@@ -5,6 +5,10 @@ DATA_DIR="${DATA_DIR:-/data}"
 MCP_TOKEN="${MCP_TOKEN:-}"
 VNC_USERNAME="${VNC_USERNAME:-shanshan}"
 VNC_PASSWORD="${VNC_PASSWORD:-}"
+BROWSER_USER="${BROWSER_USER:-browser}"
+# 新的空资料夹；旧的 $DATA_DIR/browser-profile 原样留着，退回旧版时还用它。
+PROFILE_DIR="${PROFILE_DIR:-$DATA_DIR/browser-profile-v2}"
+export DATA_DIR PROFILE_DIR BROWSER_USER
 
 fail() {
     echo "[startup error] $1" >&2
@@ -28,9 +32,18 @@ esac
 
 [ -n "$VNC_PASSWORD" ] || fail "VNC_PASSWORD is required"
 [ "${#VNC_PASSWORD}" -ge 12 ] || fail "VNC_PASSWORD must be at least 12 characters"
+id "$BROWSER_USER" >/dev/null 2>&1 || fail "user $BROWSER_USER is missing from the image"
 
-mkdir -p "$DATA_DIR/tmp" "$DATA_DIR/browser-profile"
+mkdir -p "$DATA_DIR/tmp" "$PROFILE_DIR" "$DATA_DIR/hands" "$DATA_DIR/browser-home"
 export TMPDIR="$DATA_DIR/tmp"
+# 浏览器以 $BROWSER_USER 跑，只能写自己的这几个目录。
+chown -R "$BROWSER_USER:$BROWSER_USER" "$DATA_DIR/tmp" "$PROFILE_DIR" "$DATA_DIR/hands" "$DATA_DIR/browser-home"
+chmod 700 "$PROFILE_DIR" "$DATA_DIR/hands" "$DATA_DIR/browser-home"
+chmod 1777 "$DATA_DIR/tmp"
+# 旧资料夹里登着她的号：留着能退回，但不让浏览器用户读。
+if [ -d "$DATA_DIR/browser-profile" ] && [ "$DATA_DIR/browser-profile" != "$PROFILE_DIR" ]; then
+    chmod 700 "$DATA_DIR/browser-profile"
+fi
 
 # 生成 noVNC 网页 Basic Auth 与内部 VNC 密码文件
 htpasswd -bc "$DATA_DIR/.htpasswd" "$VNC_USERNAME" "$VNC_PASSWORD" >/dev/null
@@ -46,6 +59,8 @@ rm -f /etc/nginx/sites-enabled/default /etc/nginx/conf.d/default.conf
 envsubst '${MCP_TOKEN}' \
     < /etc/nginx/templates/browser.conf.template \
     > /etc/nginx/conf.d/browser.conf
+# 这个文件里有口令原文，只给 root（nginx 主进程以 root 读配置）。
+chmod 600 /etc/nginx/conf.d/browser.conf
 
 nginx -t
 
@@ -87,16 +102,17 @@ done
 [ "$HEALTH_READY" = true ] || fail "nginx health endpoint did not become ready"
 echo "[startup] nginx health endpoint ready on :8080"
 
-# 启动虚拟显示器
-Xvfb :99 -screen 0 1280x900x24 &
+# 启动虚拟显示器（不听网络）
+Xvfb :99 -screen 0 1280x900x24 -nolisten tcp &
 XVFB_PID=$!
 export DISPLAY=:99
 sleep 2
 
-# 启动带密码的 VNC 服务；关闭 X DAMAGE，避免云端虚拟显示器黑屏或不刷新
+# 启动带密码的 VNC 服务，只听本机；关闭 X DAMAGE，避免云端虚拟显示器黑屏或不刷新
 x11vnc \
     -display :99 \
     -rfbauth "$DATA_DIR/vnc.pass" \
+    -localhost \
     -noxdamage \
     -forever \
     -shared \
@@ -104,13 +120,14 @@ x11vnc \
 VNC_PID=$!
 sleep 2
 
-# 启动 noVNC，仅供 nginx 反向代理
-websockify --web=/usr/share/novnc 6080 127.0.0.1:5900 &
+# 启动 noVNC，只听本机，仅供 nginx 反向代理
+websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900 &
 WEBSOCKIFY_PID=$!
 sleep 1
 
-# MCP 服务运行在容器内部 8081，由 nginx 的 /mcp 暴露
-PORT=8081 python main.py &
+# MCP 服务只听容器内 127.0.0.1:8081，由 nginx 的 /mcp 暴露；逛过的清单在 127.0.0.1:8082，
+# 由 nginx 的 /visits 暴露。以 $BROWSER_USER 身份、干净的环境变量启动（不带口令）。
+PORT=8081 python -m hands.launch &
 MCP_PID=$!
 
 # 任一关键进程退出，都让容器退出并由 Zeabur 自动重启，避免表面运行却持续 502

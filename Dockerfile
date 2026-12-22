@@ -47,6 +47,13 @@ RUN apt-get update && apt-get install -y \
     xvfb \
     && rm -rf /var/lib/apt/lists/*
 
+# 浏览器用的普通用户：不是 root，Chrome 才能开沙盒；也读不到口令文件和旧资料夹。
+RUN useradd --system --uid 10001 --user-group --no-create-home \
+    --home-dir /data/browser-home --shell /usr/sbin/nologin browser
+
+# 浏览器装在所有用户都能读的地方（默认装在 /root 下，普通用户进不去）。
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
 WORKDIR /app
 
 COPY requirements.txt .
@@ -54,6 +61,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 RUN playwright install chromium
 
 COPY main.py .
+COPY hands ./hands
 COPY nginx.conf /etc/nginx/templates/browser.conf.template
 COPY start.sh .
 RUN chmod +x start.sh

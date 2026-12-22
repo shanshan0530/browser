@@ -1,42 +1,119 @@
 import asyncio
+import collections
 import io
-import ipaddress
 import json
 import os
-import socket
+import re
+import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
-from mcp.server.fastmcp import FastMCP, Image
+from mcp.server.fastmcp import Context, FastMCP, Image
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 from PIL import Image as PILImage
 from playwright.async_api import BrowserContext, Page, async_playwright
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+from hands import ledger as ledger_mod
+from hands import media, netguard, pagetext, visits_page
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off", ""}
+
+
+def _env_number(name: str, default: float, low: float, high: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw) if raw else default
+    except ValueError:
+        value = default
+    return max(low, min(value, high))
 
 
 PORT = int(os.environ.get("PORT", 8080))
+# 只听容器自己：外面只能经过 nginx（/mcp 验 Bearer）进来，同一内网的别的容器直连不到。
+BIND_HOST = os.environ.get("MCP_BIND_HOST", "127.0.0.1")
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
-PROFILE_DIR = DATA_DIR / "browser-profile"
+# 全新的空资料夹。旧的 browser-profile 原样留着，退回旧版时它还在。
+PROFILE_DIR = Path(os.environ.get("PROFILE_DIR") or (DATA_DIR / "browser-profile-v2"))
+OLD_PROFILE_DIR = DATA_DIR / "browser-profile"
+HANDS_DIR = DATA_DIR / "hands"
 READ_ONLY_MODE = os.environ.get("READ_ONLY_MODE", "true").strip().lower() not in {
     "0",
     "false",
     "no",
     "off",
 }
-ALLOWED_DOMAINS = tuple(
-    domain.strip().lower().lstrip(".")
-    for domain in os.environ.get("ALLOWED_DOMAINS", "").split(",")
-    if domain.strip()
+ALLOWED_DOMAINS = netguard.parse_domains(os.environ.get("ALLOWED_DOMAINS", ""))
+BLOCKED_DOMAINS = netguard.parse_domains(
+    os.environ.get("BLOCKED_DOMAINS"), netguard.DEFAULT_BLOCKED_DOMAINS
+)
+BLOCKED_NETWORKS = netguard.parse_networks(os.environ.get("BLOCKED_NETWORKS"))
+CHROME_SANDBOX = os.environ.get("CHROME_SANDBOX", "auto").strip().lower()
+# 只给本地测试用。线上要开着画面，她才能在 noVNC 里看。
+HEADLESS = _env_flag("BROWSER_HEADLESS", False)
+VISITS_PORT = int(os.environ.get("VISITS_PORT", 8082))
+# 网关 20 秒就断，每个工具都要在这之前收住。
+TOOL_DEADLINE = _env_number("TOOL_DEADLINE_SECONDS", 15, 5, 15)
+LIMITS = ledger_mod.Limits(
+    trip_pages=int(_env_number("TRIP_MAX_PAGES", 8, 1, 100)),
+    trip_minutes=_env_number("TRIP_MAX_MINUTES", 15, 0.05, 240),
+    idle_minutes=_env_number("TRIP_IDLE_MINUTES", 10, 0.05, 240),
+    day_pages=int(_env_number("DAY_MAX_PAGES", 24, 1, 1000)),
 )
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+HANDS_DIR.mkdir(parents=True, exist_ok=True)
 
-mcp = FastMCP("browser", host="0.0.0.0", port=PORT)
+POLICY = netguard.Policy(BLOCKED_DOMAINS, ALLOWED_DOMAINS, BLOCKED_NETWORKS)
+BLOCKLOG = netguard.BlockLog()
+RESOLVER = netguard.Resolver()
+PROXY = netguard.FilterProxy(POLICY, RESOLVER, BLOCKLOG)
+LEDGER = ledger_mod.Ledger(str(HANDS_DIR / "hands.sqlite3"), LIMITS)
+STATS: collections.Counter = collections.Counter()
+READER_JS = (Path(__file__).resolve().parent / "hands" / "reader.js").read_text(encoding="utf-8")
+# 小红书在这台上挡着，它的几个工具就不列出来；家里那台放开以后自动回来。
+XHS_TOOLS = POLICY.blocked_domain("www.xiaohongshu.com") is None
+
+CHROME_ARGS = [
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-crash-reporter",
+    "--no-first-run",
+    "--disable-default-apps",
+    # 一个网页最多用 512 MB 的 JS 内存，超了这个网页崩，浏览器不崩。
+    "--js-flags=--max-old-space-size=512",
+    *media.CHROME_ARGS,
+]
+
+mcp = FastMCP(
+    "browser",
+    host=BIND_HOST,
+    port=PORT,
+    # nginx 在前面验口令，并把公网域名原样作为 Host 转进来；这里不再按 Host 拦，
+    # 否则绑 127.0.0.1 时 FastMCP 会自动只认 127.0.0.1 这个 Host，橘瓣就连不上了。
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
 
 _playwright = None
 _context: Optional[BrowserContext] = None
 _page: Optional[Page] = None
+_cdp = None
+_cdp_page: Optional[Page] = None
 _lock: Optional[asyncio.Lock] = None
+_nav_serial = 0
+_reading: Optional[pagetext.Reading] = None
+_reading_serial = -1
+SANDBOX_STATE = {"mode": CHROME_SANDBOX, "enabled": None, "reason": "", "verified": None}
 
 
 def get_lock() -> asyncio.Lock:
@@ -54,61 +131,72 @@ def write_blocked(action: str) -> str:
 
 
 def hostname_matches(hostname: str, domain: str) -> bool:
-    return hostname == domain or hostname.endswith(f".{domain}")
+    return netguard.host_matches(hostname, domain)
 
 
-def validate_public_url(url: str, required_domain: Optional[str] = None) -> Optional[str]:
-    """返回错误信息；URL 安全时返回 None。"""
-    try:
-        parsed = urlparse(url)
-    except Exception:
-        return "URL 格式无效"
+# ── 每次调用：谁在用、多久收住 ──────────────────────────────────
 
-    if parsed.scheme not in {"http", "https"}:
-        return "只允许 http 或 https URL"
-    if parsed.username or parsed.password:
-        return "URL 中不能携带用户名或密码"
+_ENTRY_CHARS = re.compile(r"[^0-9A-Za-z_.\-\u4e00-\u9fff]")
 
-    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not hostname:
-        return "URL 缺少有效域名"
 
-    if required_domain and not hostname_matches(hostname, required_domain):
-        return f"只允许访问 {required_domain} 及其子域名"
-
-    if ALLOWED_DOMAINS and not any(
-        hostname_matches(hostname, domain) for domain in ALLOWED_DOMAINS
-    ):
-        return f"域名 {hostname} 不在 ALLOWED_DOMAINS 白名单中"
-
-    if hostname == "localhost" or hostname.endswith(".local"):
-        return "禁止访问本机或局域网地址"
-
-    try:
-        addr_info = socket.getaddrinfo(
-            hostname,
-            parsed.port or (443 if parsed.scheme == "https" else 80),
-            type=socket.SOCK_STREAM,
-        )
-    except socket.gaierror:
-        return f"无法解析域名 {hostname}"
-
-    for item in addr_info:
-        raw_ip = item[4][0].split("%", 1)[0]
+def entry_of(ctx: Optional[Context]) -> str:
+    """哪个入口在用：先看请求头 X-Browser-Entry，再看 MCP 客户端名字，都没有算 default。"""
+    value = None
+    if ctx is not None:
         try:
-            address = ipaddress.ip_address(raw_ip)
-        except ValueError:
-            return f"无法验证地址 {raw_ip}"
-        if not address.is_global:
-            return f"禁止访问非公网地址 {address}"
+            request = ctx.request_context.request
+            if request is not None:
+                value = request.headers.get("x-browser-entry")
+        except Exception:
+            value = None
+        if not value:
+            try:
+                info = ctx.session.client_params.clientInfo
+                value = info.name if info else None
+            except Exception:
+                value = None
+    value = _ENTRY_CHARS.sub("", (value or "").strip())[:32]
+    return value or "default"
 
-    return None
+
+def admit(ctx: Optional[Context]) -> tuple[str, ledger_mod.Trip]:
+    entry = entry_of(ctx)
+    try:
+        return entry, LEDGER.admit(entry)
+    except ledger_mod.Refused as exc:
+        raise ToolError(str(exc)) from None
+
+
+class Deadline:
+    def __init__(self, seconds: float = TOOL_DEADLINE) -> None:
+        self.end = time.monotonic() + seconds
+
+    def left(self, reserve: float = 0.0) -> float:
+        return max(0.0, self.end - time.monotonic() - reserve)
+
+
+@asynccontextmanager
+async def browser_turn(deadline: Deadline):
+    lock = get_lock()
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=max(0.1, deadline.left(2.0)))
+    except asyncio.TimeoutError:
+        raise ToolError("浏览器正忙（上一个动作还没完），过几秒再试。") from None
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+# ── 浏览器 ──────────────────────────────────────────────────────
 
 
 async def _cleanup():
     """清理所有浏览器资源。"""
-    global _playwright, _context, _page
+    global _playwright, _context, _page, _cdp, _cdp_page
     _page = None
+    _cdp = None
+    _cdp_page = None
     if _context is not None:
         try:
             await _context.close()
@@ -123,73 +211,400 @@ async def _cleanup():
         _playwright = None
 
 
+def _sandbox_reason(exc: BaseException) -> str:
+    text = str(exc)
+    for line in text.splitlines():
+        if "sandbox" in line.lower():
+            return line.strip()[:200]
+    return (text.splitlines() or [""])[0][:200]
+
+
+def _sandbox_evidence() -> Optional[bool]:
+    """Chrome 的网页进程是不是进了自己的用户命名空间（命名空间沙盒开着的标志）。看不出来返回 None。"""
+    try:
+        procs = {}
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{name}/cmdline", "rb") as fh:
+                    cmd = fh.read()
+                with open(f"/proc/{name}/status") as fh:
+                    ppid = next(l.split()[1] for l in fh if l.startswith("PPid:"))
+            except (OSError, StopIteration):
+                continue
+            procs[name] = (ppid, cmd)
+        marker = f"--user-data-dir={PROFILE_DIR}".encode()
+        roots = [pid for pid, (_, cmd) in procs.items() if marker in cmd and b"--type=" not in cmd]
+        if not roots:
+            return None
+        root_ns = os.readlink(f"/proc/{roots[0]}/ns/user")
+        family, frontier = set(roots), list(roots)
+        while frontier:
+            parent = frontier.pop()
+            for pid, (ppid, _) in procs.items():
+                if ppid == parent and pid not in family:
+                    family.add(pid)
+                    frontier.append(pid)
+        for pid in family:
+            cmd = procs[pid][1]
+            if b"--type=renderer" in cmd or b"--type=zygote" in cmd:
+                try:
+                    if os.readlink(f"/proc/{pid}/ns/user") != root_ns:
+                        return True
+                except OSError:
+                    return True  # 读不到别人的命名空间，本身就说明被隔开了
+        return False
+    except Exception:
+        return None
+
+
+async def _launch(pw) -> BrowserContext:
+    options = dict(
+        user_data_dir=str(PROFILE_DIR),
+        headless=HEADLESS,
+        args=list(CHROME_ARGS),
+        viewport={"width": 1280, "height": 900},
+        # 每个请求都走本机的过滤代理；Playwright 会顺手把 127.0.0.1 也强制走代理。
+        proxy={"server": f"http://127.0.0.1:{PROXY.port}"},
+        service_workers="block",
+        accept_downloads=False,
+        reduced_motion="reduce",
+        timeout=12000,
+    )
+    if HEADLESS:
+        options["channel"] = "chromium"
+    mode = CHROME_SANDBOX
+    reason = ""
+    if mode == "off":
+        reason = "CHROME_SANDBOX=off"
+    elif SANDBOX_STATE["enabled"] is False and SANDBOX_STATE["reason"] and mode != "on":
+        # 这个进程里已经试过开不了，浏览器重启时不再白试一次。
+        reason = SANDBOX_STATE["reason"]
+    elif os.geteuid() == 0:
+        reason = "以 root 身份运行，Chrome 不让在 root 下开沙盒"
+        if mode == "on":
+            raise RuntimeError(reason)
+    else:
+        try:
+            context = await pw.chromium.launch_persistent_context(chromium_sandbox=True, **options)
+            SANDBOX_STATE.update(enabled=True, reason="")
+            SANDBOX_STATE["verified"] = _sandbox_evidence()
+            return context
+        except Exception as exc:
+            reason = _sandbox_reason(exc)
+            if mode == "on":
+                raise
+    context = await pw.chromium.launch_persistent_context(chromium_sandbox=False, **options)
+    SANDBOX_STATE.update(enabled=False, reason=reason, verified=False)
+    print(f"[browser] Chrome 沙盒没开：{reason}", flush=True)
+    return context
+
+
+def _on_navigated(frame) -> None:
+    global _nav_serial
+    page = _page
+    if page is not None and frame == page.main_frame:
+        _nav_serial += 1
+
+
+def _close_popup(popup: Page) -> None:
+    STATS["popups_closed"] += 1
+
+    async def close() -> None:
+        try:
+            await popup.close()
+        except Exception:
+            pass
+
+    asyncio.ensure_future(close())
+
+
+def _adopt(page: Page) -> Page:
+    global _page, _cdp, _cdp_page
+    _page = page
+    _cdp = None
+    _cdp_page = None
+    if not getattr(page, "_hands_wired", False):
+        page.on("popup", _close_popup)
+        page.on("framenavigated", _on_navigated)
+        setattr(page, "_hands_wired", True)
+    return page
+
+
+async def _route(route, request) -> None:
+    """页面发出的每个请求先过这里：视频流不发，被挡的网站和写死的内网地址不发。"""
+    try:
+        url = request.url
+        if media.classify(url, request.resource_type):
+            STATS["media_blocked"] += 1
+            await route.abort("blockedbyclient")
+            return
+        if url.startswith(("http://", "https://", "ws://", "wss://")):
+            host = urlparse(url).hostname or ""
+            reason = POLICY.static_reason(host)
+            if reason:
+                STATS["requests_blocked"] += 1
+                BLOCKLOG.add(netguard.normalize_host(host), reason, "route")
+                await route.abort("blockedbyclient")
+                return
+        await route.continue_()
+    except Exception:
+        pass
+
+
+_starting: Optional[asyncio.Future] = None
+
+
+async def _start_browser() -> Page:
+    global _playwright, _context
+    await _cleanup()
+    if PROXY.port is None:
+        PROXY.start()
+    _playwright = await async_playwright().start()
+    _context = await _launch(_playwright)
+    await _context.add_init_script(script=media.INIT_SCRIPT)
+    await _context.route("**/*", _route)
+    pages = _context.pages
+    return _adopt(pages[0] if pages else await _context.new_page())
+
+
 async def ensure_page() -> Page:
     """获取可用页面，自动处理崩溃恢复。"""
-    global _playwright, _context, _page
+    global _starting
 
     if _page is not None and not _page.is_closed():
         try:
-            await _page.evaluate("1")
+            await asyncio.wait_for(_page.evaluate("1"), 3)
             return _page
         except Exception:
             pass
 
     if _context is not None:
         try:
-            pages = _context.pages
-            for page in pages:
+            for page in _context.pages:
                 if not page.is_closed():
-                    _page = page
-                    await _page.evaluate("1")
-                    return _page
-            _page = await _context.new_page()
-            return _page
+                    await asyncio.wait_for(page.evaluate("1"), 3)
+                    return _adopt(page)
+            return _adopt(await _context.new_page())
         except Exception:
             pass
 
-    await _cleanup()
+    # 启动放在单独的任务里：这次调用超时了，启动也接着做完，下一次调用直接用，
+    # 不会因为半路取消而每次都从头再起一遍。
+    if _starting is None or _starting.done():
+        _starting = asyncio.ensure_future(_start_browser())
+    return await asyncio.shield(_starting)
 
-    _playwright = await async_playwright().start()
-    _context = await _playwright.chromium.launch_persistent_context(
-        user_data_dir=str(PROFILE_DIR),
-        headless=False,
-        args=[
-            "--no-sandbox",
-            "--disable-setuid-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-gpu",
-            "--disable-blink-features=AutomationControlled",
-            "--disable-crash-reporter",
-            "--no-first-run",
-            "--disable-default-apps",
-        ],
-        viewport={"width": 1280, "height": 900},
-        user_agent=(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
+
+async def page_within(deadline: Deadline) -> Page:
+    try:
+        return await asyncio.wait_for(ensure_page(), timeout=max(1.0, deadline.left(1.0)))
+    except asyncio.TimeoutError:
+        raise ToolError("浏览器还在启动，过几秒再试。") from None
+
+
+async def _cdp_for(page: Page):
+    global _cdp, _cdp_page
+    if _cdp is None or _cdp_page is not page:
+        _cdp = await _context.new_cdp_session(page)
+        _cdp_page = page
+    return _cdp
+
+
+async def _stop_loading(page: Page) -> None:
+    try:
+        session = await _cdp_for(page)
+        await asyncio.wait_for(session.send("Page.stopLoading"), 2)
+    except Exception:
+        pass
+
+
+async def _title(page: Page) -> str:
+    try:
+        return (await asyncio.wait_for(page.title(), 2)).strip()[:200]
+    except Exception:
+        return ""
+
+
+def _host(url: str) -> str:
+    try:
+        return netguard.normalize_host(urlparse(url).hostname or "")
+    except ValueError:
+        return ""
+
+
+def _explain(exc: BaseException, events, url: str) -> str:
+    text = str(exc)
+    if events:
+        event = events[-1]
+        prefix = "" if event.host == _host(url) else "跳转后"
+        where = "一个 IP 地址" if netguard.as_ip(event.host) else event.host
+        return f"{prefix}要去的{where}被挡：{event.reason}"
+    table = [
+        ("ERR_BLOCKED_BY_CLIENT", "被浏览器自己挡了（视频文件或者不让去的地址）"),
+        ("ERR_NAME_NOT_RESOLVED", "域名解析不了"),
+        ("ERR_CONNECTION_REFUSED", "对方拒绝连接"),
+        ("ERR_CONNECTION_TIMED_OUT", "连接超时"),
+        ("ERR_TUNNEL_CONNECTION_FAILED", "连不上"),
+        ("ERR_PROXY_CONNECTION_FAILED", "本机代理没起来"),
+        ("ERR_CERT", "网站证书不对"),
+        ("ERR_SSL", "加密连接出错"),
+        ("ERR_TOO_MANY_REDIRECTS", "跳转次数太多"),
+        ("ERR_ABORTED", "加载被中止（可能是下载文件或者被别的跳转打断）"),
+        ("ERR_EMPTY_RESPONSE", "对方什么都没回"),
+    ]
+    for code, meaning in table:
+        if code in text:
+            return meaning
+    return (text.splitlines() or ["出错了"])[0][:200]
+
+
+def _block_summary(events) -> str:
+    if not events:
+        return ""
+    counts = collections.Counter(event.reason.split("（", 1)[0] for event in events)
+    detail = "、".join(f"{reason} {n} 个" for reason, n in counts.most_common(4))
+    return f"页面里有 {len(events)} 个请求被挡（{detail}）。"
+
+
+async def _open_page(
+    entry: str, trip: ledger_mod.Trip, url: str, *, deadline: Deadline, referer: Optional[str] = None
+) -> str:
+    """开一个新网页：先占一页的数，再打开；跳转以后的地址再查一遍。"""
+    page = await page_within(deadline)  # 浏览器还没起来就不占页数
+    try:
+        ticket = LEDGER.reserve_page(trip.id, entry, url)
+    except ledger_mod.Refused as exc:
+        raise ToolError(str(exc)) from None
+    counts = (
+        f"这一趟第 {ticket.trip_page}/{LIMITS.trip_pages} 页，今天第 {ticket.day_page}/{LIMITS.day_pages} 页"
+    )
+    mark = BLOCKLOG.mark()
+    media_before = STATS["media_blocked"]
+    before_url = page.url
+    status = ""
+    partial = False
+    try:
+        response = await page.goto(
+            url,
+            wait_until="domcontentloaded",
+            timeout=max(1000, deadline.left(2.5) * 1000),
+            referer=referer,
+        )
+        status = str(response.status) if response is not None else ""
+    except PlaywrightTimeoutError:
+        partial = True
+        await _stop_loading(page)
+    except Exception as exc:
+        reason = _explain(exc, BLOCKLOG.since(mark), url)
+        LEDGER.finish_page(ticket.visit_id, url=url, title="", status="没打开", note=reason)
+        raise ToolError(f"没打开：{reason}。（{counts}，没打开也算一次）") from None
+
+    final = page.url
+    events = BLOCKLOG.since(mark)
+    final_host = _host(final)
+    late_reason = None
+    if final.startswith(("http://", "https://")):
+        late_reason = POLICY.url_reason(final)
+        if not late_reason:
+            hit = [event for event in events if event.host == final_host]
+            if hit:
+                late_reason = hit[-1].reason
+    if late_reason:
+        try:
+            await page.goto("about:blank", timeout=3000)
+        except Exception:
+            pass
+        LEDGER.finish_page(ticket.visit_id, url=final, title="", status="被挡", note=f"跳转后被挡：{late_reason}")
+        where = "一个 IP 地址" if netguard.as_ip(final_host) else (final_host or "别处")
+        raise ToolError(f"被挡：网页把浏览器转到了{where}，{late_reason}。没去，已经退回空白页。（{counts}）")
+    if partial and final == before_url:
+        LEDGER.finish_page(ticket.visit_id, url=url, title="", status="超时", note="15 秒内没打开")
+        raise ToolError(f"打开超时：{TOOL_DEADLINE:g} 秒内没打开，已经停下。（{counts}，没打开也算一次）")
+
+    title = await _title(page)
+    blocked_text = _block_summary(events)
+    media_count = STATS["media_blocked"] - media_before
+    note = "；".join(
+        bit
+        for bit in (
+            "没加载完就停了" if partial else "",
+            f"挡了 {len(events)} 个请求" if events else "",
+            f"挡了 {media_count} 个视频请求" if media_count else "",
+        )
+        if bit
+    )
+    LEDGER.finish_page(ticket.visit_id, url=final, title=title, status=status or "部分", note=note)
+    lines = [f"已打开：{title or '（没有标题）'}", f"地址：{final}"]
+    if netguard.normalize_host(urlparse(url).hostname or "") != final_host or final.rstrip("/") != url.rstrip("/"):
+        lines.append(f"（从 {url} 跳转过来）")
+    lines.append(f"状态码：{status or '未知'}" + ("；15 秒内没加载完，已经停下，内容可能不全" if partial else ""))
+    lines.append(counts + "。")
+    if blocked_text:
+        lines.append(blocked_text)
+    if media_count:
+        lines.append(f"视频、音频请求挡掉了 {media_count} 个（服务器上不放视频，封面、标题、简介、字幕照常）。")
+    lines.append("接着用 read_page 读字和链接。")
+    return "\n".join(lines)
+
+
+async def _extract(page: Page, deadline: Deadline) -> dict:
+    session = await _cdp_for(page)
+    tree = await asyncio.wait_for(session.send("Page.getFrameTree"), 3)
+    world = await asyncio.wait_for(
+        session.send(
+            "Page.createIsolatedWorld",
+            {"frameId": tree["frameTree"]["frame"]["id"], "worldName": "hands-reader"},
         ),
+        3,
     )
-    await _context.add_init_script(
-        "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
+    budget_ms = int(max(1.0, deadline.left(1.5)) * 1000)
+    opts = {"maxNodes": 40000, "maxChars": 60000, "maxLinks": 600, "trackWaitMs": min(2000, budget_ms // 3)}
+    result = await asyncio.wait_for(
+        session.send(
+            "Runtime.evaluate",
+            {
+                "expression": f"({READER_JS})({json.dumps(opts)})",
+                "contextId": world["executionContextId"],
+                "returnByValue": True,
+                "awaitPromise": True,
+                "timeout": budget_ms,
+            },
+        ),
+        budget_ms / 1000 + 1,
     )
-
-    pages = _context.pages
-    _page = pages[0] if pages else await _context.new_page()
-    return _page
+    if "exceptionDetails" in result:
+        detail = result["exceptionDetails"].get("text") or "脚本出错"
+        raise ToolError(f"读这一页出错了：{detail}")
+    return result.get("result", {}).get("value") or {}
 
 
 # ── 状态与通用浏览器工具 ──────────────────────────────────────
 
 
 @mcp.tool()
-async def security_status() -> str:
-    """查看浏览器 MCP 当前的安全模式和域名白名单。"""
+async def security_status(ctx: Context) -> str:
+    """查看浏览器 MCP 当前的安全设置、上限和用量。"""
     return json.dumps(
         {
             "read_only_mode": READ_ONLY_MODE,
             "allowed_domains": list(ALLOWED_DOMAINS),
+            "blocked_domains": list(BLOCKED_DOMAINS),
+            "blocked_extra_networks": len(BLOCKED_NETWORKS),
+            "internal_network": "每个请求都经过本机过滤代理，非公网地址一律不连（含跳转之后）",
             "profile_dir": str(PROFILE_DIR),
+            "old_profile_kept": OLD_PROFILE_DIR.exists(),
+            "chrome_sandbox": SANDBOX_STATE,
+            "user_agent": "Chrome 自己的，不改；navigator.webdriver 不隐藏",
+            "video": "不自动播放、视频流不下载、动图只显示第一帧",
+            "media_requests_blocked": STATS["media_blocked"],
+            "requests_blocked": STATS["requests_blocked"] + PROXY.stats["blocked"],
+            "popups_closed": STATS["popups_closed"],
+            "xhs_tools_listed": XHS_TOOLS,
+            "tool_deadline_seconds": TOOL_DEADLINE,
+            "your_entry": entry_of(ctx),
+            "usage": LEDGER.status(),
         },
         ensure_ascii=False,
         indent=2,
@@ -197,36 +612,95 @@ async def security_status() -> str:
 
 
 @mcp.tool()
-async def navigate(url: str) -> str:
-    """打开一个公网网页。"""
-    error = validate_public_url(url)
-    if error:
-        return f"[已阻止] navigate：{error}"
-
-    async with get_lock():
-        try:
-            page = await ensure_page()
-            response = await page.goto(
-                url,
-                wait_until="domcontentloaded",
-                timeout=30000,
-            )
-            status = response.status if response else "unknown"
-            return f"已打开: {page.url}  状态码: {status}"
-        except Exception as exc:
-            return f"[错误] navigate 失败: {exc}"
+async def navigate(ctx: Context, url: str) -> str:
+    """打开一个公网网页（知道地址时用）。顺着页面里的链接走，用 read_page 再 open_link。"""
+    deadline = Deadline()
+    url = (url or "").strip()
+    entry, trip = admit(ctx)
+    reason = await POLICY.check_url(url, RESOLVER)
+    if not reason:
+        kind = pagetext.action_kind(url)
+        reason = pagetext.action_text(kind) if kind else None
+    if reason:
+        LEDGER.record_blocked(trip.id, entry, url, reason)
+        raise ToolError(f"[已阻止] navigate：{reason}")
+    async with browser_turn(deadline):
+        return await _open_page(entry, trip, url, deadline=deadline)
 
 
 @mcp.tool()
-async def screenshot(quality: int = 60):
+async def read_page(ctx: Context, part: int = 1) -> str:
+    """
+    读当前网页：标题、看得见的正文、页里的链接（带编号，给 open_link 用）。
+    正文分段，每段约 3 千 token；part 从 1 开始，part=1 会重新读一遍。隐藏的字不读。
+    """
+    global _reading, _reading_serial
+    deadline = Deadline()
+    part = int(part)
+    admit(ctx)
+    async with browser_turn(deadline):
+        page = await page_within(deadline)
+        fresh = (
+            _reading is not None and _reading_serial == _nav_serial and _reading.url == page.url
+        )
+        if part > 1 and not fresh:
+            raise ToolError("页面已经变了，先用 read_page（part=1）重新读。")
+        if part <= 1 or not fresh:
+            try:
+                raw = await _extract(page, deadline)
+            except ToolError:
+                raise
+            except Exception as exc:
+                raise ToolError(f"读这一页出错了：{_explain(exc, [], page.url)}") from None
+            _reading = pagetext.build(raw, POLICY)
+            _reading_serial = _nav_serial
+        total = len(_reading.parts)
+        if part < 1 or part > total:
+            raise ToolError(f"没有第 {part} 段，这一页一共 {total} 段。")
+        return _reading.parts[part - 1]
+
+
+@mcp.tool()
+async def open_link(ctx: Context, number: int) -> str:
+    """
+    打开 read_page 刚列出来的第 number 个链接。只认刚才那一页给的编号，
+    不是通用点击；登录、发帖、付款这类链接没有编号，打不开。
+    """
+    deadline = Deadline()
+    entry, trip = admit(ctx)
+    async with browser_turn(deadline):
+        page = await page_within(deadline)
+        if _reading is None:
+            raise ToolError("还没读过这一页：先 read_page，再按编号打开。")
+        if _reading_serial != _nav_serial or _reading.url != page.url:
+            raise ToolError("页面已经变了，编号对不上：先 read_page 重新读。")
+        url = _reading.links.get(int(number))
+        if not url:
+            raise ToolError(f"这一页没有编号 {number} 的链接（有编号的一共 {len(_reading.links)} 个）。")
+        reason = await POLICY.check_url(url, RESOLVER)
+        if not reason:
+            kind = pagetext.action_kind(url)
+            reason = pagetext.action_text(kind) if kind else None
+        if reason:
+            LEDGER.record_blocked(trip.id, entry, url, reason)
+            raise ToolError(f"[已阻止] open_link：{reason}")
+        return await _open_page(entry, trip, url, deadline=deadline, referer=_reading.url)
+
+
+@mcp.tool()
+async def screenshot(ctx: Context, quality: int = 60):
     """
     截取当前页面。quality: 1-100，默认 60，扫码建议 90。
     """
+    deadline = Deadline()
     quality = max(1, min(int(quality), 100))
-    async with get_lock():
+    admit(ctx)
+    async with browser_turn(deadline):
         try:
-            page = await ensure_page()
-            png_data = await page.screenshot(type="png", full_page=False)
+            page = await page_within(deadline)
+            png_data = await page.screenshot(
+                type="png", full_page=False, timeout=max(1000, deadline.left(1.0) * 1000)
+            )
             image = PILImage.open(io.BytesIO(png_data))
             if image.width > 1000:
                 ratio = 1000 / image.width
@@ -242,113 +716,130 @@ async def screenshot(quality: int = 60):
                 optimize=True,
             )
             return Image(data=buffer.getvalue(), format="jpeg")
+        except ToolError:
+            raise
         except Exception as exc:
-            return f"[错误] screenshot 失败: {exc}"
+            raise ToolError(f"[错误] screenshot 失败: {exc}") from None
 
 
 @mcp.tool()
-async def execute_js(script: str) -> str:
+async def execute_js(ctx: Context, script: str) -> str:
     """在当前页面执行 JavaScript。只读模式下禁用。"""
     if READ_ONLY_MODE:
-        return write_blocked("execute_js")
+        raise ToolError(write_blocked("execute_js"))
 
-    async with get_lock():
+    deadline = Deadline()
+    admit(ctx)
+    async with browser_turn(deadline):
         try:
-            page = await ensure_page()
-            result = await page.evaluate(script)
+            page = await page_within(deadline)
+            result = await asyncio.wait_for(page.evaluate(script), deadline.left(0.5))
             if result is None:
                 return "null"
             return json.dumps(result, ensure_ascii=False, indent=2)
         except Exception as exc:
-            return f"[错误] execute_js 失败: {exc}"
+            raise ToolError(f"[错误] execute_js 失败: {exc}") from None
 
 
 @mcp.tool()
-async def click(selector: str) -> str:
+async def click(ctx: Context, selector: str) -> str:
     """点击页面元素。只读模式下禁用。"""
     if READ_ONLY_MODE:
-        return write_blocked("click")
+        raise ToolError(write_blocked("click"))
 
-    async with get_lock():
+    deadline = Deadline()
+    admit(ctx)
+    async with browser_turn(deadline):
         try:
-            page = await ensure_page()
-            await page.click(selector, timeout=10000)
+            page = await page_within(deadline)
+            await page.click(selector, timeout=min(10000, deadline.left(1.0) * 1000))
             await page.wait_for_timeout(500)
             return f"已点击: {selector}"
         except Exception as exc:
-            return f"[错误] click 失败: {exc}"
+            raise ToolError(f"[错误] click 失败: {exc}") from None
 
 
 @mcp.tool()
-async def type_text(selector: str, text: str, human_like: bool = False) -> str:
+async def type_text(ctx: Context, selector: str, text: str, human_like: bool = False) -> str:
     """向输入框写入文字。只读模式下禁用。"""
     if READ_ONLY_MODE:
-        return write_blocked("type_text")
+        raise ToolError(write_blocked("type_text"))
 
-    async with get_lock():
+    deadline = Deadline()
+    admit(ctx)
+    async with browser_turn(deadline):
         try:
-            page = await ensure_page()
+            page = await page_within(deadline)
+            timeout = min(10000, deadline.left(1.0) * 1000)
             if human_like:
-                await page.click(selector, timeout=10000)
+                await page.click(selector, timeout=timeout)
                 await page.fill(selector, "")
                 await page.keyboard.type(text, delay=40)
             else:
-                await page.fill(selector, text, timeout=10000)
+                await page.fill(selector, text, timeout=timeout)
             return f"已输入到 {selector}"
         except Exception as exc:
-            return f"[错误] type_text 失败: {exc}"
+            raise ToolError(f"[错误] type_text 失败: {exc}") from None
 
 
 @mcp.tool()
-async def scroll(direction: str = "down", amount: int = 600) -> str:
+async def scroll(ctx: Context, direction: str = "down", amount: int = 600) -> str:
     """
     向上或向下滚动页面。direction: up/down，amount: 像素数。
     """
     normalized_direction = direction.strip().lower()
     if normalized_direction not in {"up", "down"}:
-        return "[错误] direction 只能是 up 或 down"
+        raise ToolError("[错误] direction 只能是 up 或 down")
 
+    deadline = Deadline()
     amount = max(1, min(abs(int(amount)), 5000))
-    async with get_lock():
+    admit(ctx)
+    async with browser_turn(deadline):
         try:
-            page = await ensure_page()
+            page = await page_within(deadline)
             delta = amount if normalized_direction == "down" else -amount
-            await page.evaluate("(delta) => window.scrollBy(0, delta)", delta)
+            await asyncio.wait_for(page.evaluate("(delta) => window.scrollBy(0, delta)", delta), 3)
             await page.wait_for_timeout(400)
-            scroll_y = await page.evaluate("window.scrollY")
+            scroll_y = await asyncio.wait_for(page.evaluate("window.scrollY"), 3)
             return (
                 f"已滚动 {normalized_direction} {amount}px，"
                 f"当前 scrollY: {scroll_y}"
             )
         except Exception as exc:
-            return f"[错误] scroll 失败: {exc}"
+            raise ToolError(f"[错误] scroll 失败: {exc}") from None
 
 
 @mcp.tool()
-async def wait_for(selector: str, timeout: int = 10000) -> str:
-    """等待页面元素出现。"""
-    timeout = max(100, min(int(timeout), 60000))
-    async with get_lock():
+async def wait_for(ctx: Context, selector: str, timeout: int = 10000) -> str:
+    """等待页面元素出现（最多等 12 秒）。"""
+    deadline = Deadline()
+    timeout = max(100, min(int(timeout), 12000))
+    admit(ctx)
+    async with browser_turn(deadline):
         try:
-            page = await ensure_page()
-            await page.wait_for_selector(selector, timeout=timeout)
+            page = await page_within(deadline)
+            await page.wait_for_selector(selector, timeout=min(timeout, deadline.left(1.0) * 1000))
             return f"元素已出现: {selector}"
         except Exception as exc:
-            return f"[错误] wait_for 失败: {exc}"
+            raise ToolError(f"[错误] wait_for 失败: {exc}") from None
 
 
 @mcp.tool()
-async def get_url() -> str:
+async def get_url(ctx: Context) -> str:
     """查看当前页面 URL。"""
-    async with get_lock():
+    deadline = Deadline()
+    admit(ctx)
+    async with browser_turn(deadline):
         try:
-            page = await ensure_page()
+            page = await page_within(deadline)
             return page.url
+        except ToolError:
+            raise
         except Exception as exc:
-            return f"[错误] get_url 失败: {exc}"
+            raise ToolError(f"[错误] get_url 失败: {exc}") from None
 
 
-# ── 小红书专用工具 ────────────────────────────────────────────
+# ── 小红书专用工具（小红书被挡时不列出来）────────────────────────
 
 XHS_FEED_JS = """
 (() => {
@@ -416,58 +907,54 @@ XHS_NOTE_JS = """
 """
 
 
-@mcp.tool()
-async def read_xhs_feed(count: int = 10) -> str:
+async def read_xhs_feed(ctx: Context, count: int = 10) -> str:
     """
     读取小红书首页笔记，返回标题、作者、点赞数和链接。
     """
+    deadline = Deadline()
     count = max(1, min(int(count), 30))
-    async with get_lock():
+    entry, trip = admit(ctx)
+    async with browser_turn(deadline):
+        page = await page_within(deadline)
+        current_host = (urlparse(page.url).hostname or "").lower()
+        if not hostname_matches(current_host, "xiaohongshu.com"):
+            await _open_page(entry, trip, "https://www.xiaohongshu.com/explore", deadline=deadline)
         try:
-            page = await ensure_page()
-            current = page.url
-            current_host = (urlparse(current).hostname or "").lower()
-            if not hostname_matches(current_host, "xiaohongshu.com"):
-                await page.goto(
-                    "https://www.xiaohongshu.com/explore",
-                    wait_until="domcontentloaded",
-                    timeout=30000,
-                )
             try:
-                await page.wait_for_selector(".note-item", timeout=5000)
+                await page.wait_for_selector(".note-item", timeout=min(5000, deadline.left(1.5) * 1000))
             except Exception:
-                await page.wait_for_timeout(2000)
-
+                await page.wait_for_timeout(min(2000, deadline.left(1.0) * 1000))
             result = await page.evaluate(XHS_FEED_JS)
             if result:
                 result = result[:count]
             return json.dumps(result, ensure_ascii=False, indent=2)
         except Exception as exc:
-            return f"[错误] read_xhs_feed 失败: {exc}"
+            raise ToolError(f"[错误] read_xhs_feed 失败: {exc}") from None
 
 
-@mcp.tool()
-async def read_xhs_note(url: str, comment_count: int = 10) -> str:
+async def read_xhs_note(ctx: Context, url: str, comment_count: int = 10) -> str:
     """
     读取一篇小红书笔记的标题、正文、作者、标签和评论。
     """
-    error = validate_public_url(url, required_domain="xiaohongshu.com")
-    if error:
-        return f"[已阻止] read_xhs_note：{error}"
+    deadline = Deadline()
+    url = (url or "").strip()
+    if not hostname_matches(_host(url), "xiaohongshu.com"):
+        raise ToolError("[已阻止] read_xhs_note：只允许访问 xiaohongshu.com 及其子域名")
+    entry, trip = admit(ctx)
+    reason = await POLICY.check_url(url, RESOLVER)
+    if reason:
+        LEDGER.record_blocked(trip.id, entry, url, reason)
+        raise ToolError(f"[已阻止] read_xhs_note：{reason}")
 
     comment_count = max(0, min(int(comment_count), 50))
-    async with get_lock():
+    async with browser_turn(deadline):
+        await _open_page(entry, trip, url, deadline=deadline)
         try:
-            page = await ensure_page()
-            await page.goto(
-                url,
-                wait_until="domcontentloaded",
-                timeout=30000,
-            )
+            page = await page_within(deadline)
             try:
-                await page.wait_for_selector("#detail-desc", timeout=5000)
+                await page.wait_for_selector("#detail-desc", timeout=min(5000, deadline.left(1.5) * 1000))
             except Exception:
-                await page.wait_for_timeout(2000)
+                await page.wait_for_timeout(min(2000, deadline.left(1.0) * 1000))
 
             script = XHS_NOTE_JS.replace(
                 "__COMMENT_COUNT__",
@@ -476,18 +963,19 @@ async def read_xhs_note(url: str, comment_count: int = 10) -> str:
             result = await page.evaluate(script)
             return json.dumps(result, ensure_ascii=False, indent=2)
         except Exception as exc:
-            return f"[错误] read_xhs_note 失败: {exc}"
+            raise ToolError(f"[错误] read_xhs_note 失败: {exc}") from None
 
 
-@mcp.tool()
-async def like_xhs_note() -> str:
+async def like_xhs_note(ctx: Context) -> str:
     """给当前小红书笔记点赞。只读模式下禁用。"""
     if READ_ONLY_MODE:
-        return write_blocked("like_xhs_note")
+        raise ToolError(write_blocked("like_xhs_note"))
 
-    async with get_lock():
+    deadline = Deadline()
+    admit(ctx)
+    async with browser_turn(deadline):
         try:
-            page = await ensure_page()
+            page = await page_within(deadline)
             await page.click(
                 ".interact-container .like-wrapper",
                 timeout=5000,
@@ -499,24 +987,25 @@ async def like_xhs_note() -> str:
             )
             return "已点赞" if is_liked else "已取消点赞"
         except Exception as exc:
-            return f"[错误] like_xhs_note 失败: {exc}"
+            raise ToolError(f"[错误] like_xhs_note 失败: {exc}") from None
 
 
-@mcp.tool()
-async def comment_xhs_note(text: str) -> str:
+async def comment_xhs_note(ctx: Context, text: str) -> str:
     """在当前小红书笔记下发表评论。只读模式下禁用。"""
     if READ_ONLY_MODE:
-        return write_blocked("comment_xhs_note")
+        raise ToolError(write_blocked("comment_xhs_note"))
 
     text = text.strip()
     if not text:
-        return "[错误] 评论内容不能为空"
+        raise ToolError("[错误] 评论内容不能为空")
     if len(text) > 500:
-        return "[错误] 评论内容不能超过 500 个字符"
+        raise ToolError("[错误] 评论内容不能超过 500 个字符")
 
-    async with get_lock():
+    deadline = Deadline()
+    admit(ctx)
+    async with browser_turn(deadline):
         try:
-            page = await ensure_page()
+            page = await page_within(deadline)
             await page.click("#content-textarea", timeout=5000)
             await page.wait_for_timeout(300)
             await page.keyboard.type(text, delay=40)
@@ -529,8 +1018,24 @@ async def comment_xhs_note(text: str) -> str:
             await page.wait_for_timeout(1000)
             return "评论已发送"
         except Exception as exc:
-            return f"[错误] comment_xhs_note 失败: {exc}"
+            raise ToolError(f"[错误] comment_xhs_note 失败: {exc}") from None
+
+
+if XHS_TOOLS:
+    for _tool in (read_xhs_feed, read_xhs_note, like_xhs_note, comment_xhs_note):
+        mcp.tool()(_tool)
+
+
+def run() -> None:
+    PROXY.start()
+    visits_page.serve(LEDGER.path, LIMITS, port=VISITS_PORT)
+    print(
+        f"[browser] MCP 在 {BIND_HOST}:{PORT}，清单页在 127.0.0.1:{VISITS_PORT}，"
+        f"过滤代理在 127.0.0.1:{PROXY.port}；资料夹 {PROFILE_DIR}",
+        flush=True,
+    )
+    mcp.run(transport="streamable-http")
 
 
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http")
+    run()
