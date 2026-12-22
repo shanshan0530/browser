@@ -5,7 +5,7 @@
 - `/mcp`：Bearer Token
 - noVNC 浏览器界面和逛过的清单 `/visits`：用户名和密码
 
-**分支说明**：线上用 `feature/security-readonly-auth`（带锁）或它后面的分支（比如 `kiro/kiro-browser-hands`）。
+**分支说明**：线上用 `feature/security-readonly-auth`（带锁）或它后面的分支（现在是 `claude/browser-hands-fix`）。
 `main` 是没锁的旧版，不要部署，也不要把新分支合回去。换版和退回见 [docs/换版和退回.md](docs/换版和退回.md)。
 
 ## 必填环境变量
