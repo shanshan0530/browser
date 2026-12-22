@@ -473,3 +473,57 @@ def test_launch_env_drops_secrets():
     assert "SOME_OTHER_SECRET" not in env
     assert env["READ_ONLY_MODE"] == "true" and env["BLOCKED_DOMAINS"] == "" and env["DISPLAY"] == ":99"
     assert env["HOME"] == "/data/browser-home" and env["USER"] == "browser"
+
+
+# ── 时区：一天从她那边的半夜算起 ──
+
+
+def test_day_rolls_over_at_los_angeles_midnight(tmp_path):
+    assert ledger.ZONE.key == "America/Los_Angeles"
+    midnight = 1_766_476_800.0  # 2025-12-23 08:00 UTC = 洛杉矶 12-23 00:00
+    assert ledger.day_key(midnight - 1) == "2025-12-22"
+    assert ledger.day_key(midnight) == "2025-12-23"
+    assert ledger.hhmm(midnight + 60) == "洛杉矶时间 00:01"
+    # 夏令时那半年差 7 小时
+    assert ledger.day_key(1_782_889_200.0) == "2026-07-01" and ledger.day_key(1_782_889_199.0) == "2026-06-30"
+    clock = Clock()
+    clock.t = midnight - 600
+    led = _ledger(tmp_path, clock, day_pages=1)
+    led.reserve_page(led.admit("a").id, "a", "https://a.example/")
+    with pytest.raises(ledger.Refused) as exc:
+        led.reserve_page(led.admit("a").id, "a", "https://a.example/")
+    assert exc.value.code == "day" and "UTC" not in str(exc.value)
+    clock.t = midnight + 1
+    assert led.reserve_page(led.admit("b").id, "b", "https://a.example/").day_page == 1
+    page = visits_page.render(led.path, led.limits, now=clock.t)
+    assert "UTC" not in page and "洛杉矶时间" in page and "00:00" in page and "23:50" in page
+
+
+def test_timezone_bad_value_falls_back():
+    for raw in (None, "", "没有这个地方", "../../etc/passwd"):
+        assert ledger._load_zone(raw)[0].key == "America/Los_Angeles"
+    assert ledger._load_zone("Asia/Taipei")[1] == "Asia/Taipei 时间"
+
+
+def test_selfcheck_loopback_and_env(monkeypatch, tmp_path, capsys):
+    from hands import selfcheck
+
+    rows = {
+        "/proc/net/tcp": ["0100007F:1F91", "0B00007F:A8A3", "00000000:1F90", "0500A8C0:1770"],
+        "/proc/net/tcp6": ["00000000000000000000000001000000:0050", "0000000000000000FFFF00000100007F:0051",
+                           "00000000000000000000000000000000:0052"],
+    }
+    real_open = open
+
+    def fake_open(path, *a, **k):
+        if path in rows:
+            import io
+            return io.StringIO("头\n" + "\n".join(f" 0: {r} 00000000:0000 0A" for r in rows[path]))
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    got = dict(selfcheck._listening())
+    assert got[0x1F91] == got[0xA8A3] == got[0x50] == got[0x51] == "只有本机"
+    assert got[0x1F90] == got[0x52] == "0.0.0.0/::" and got[0x1770] == "其他地址"
+    monkeypatch.undo()
+    assert "PATH" in selfcheck._env_names(os.getpid(), os.getuid())

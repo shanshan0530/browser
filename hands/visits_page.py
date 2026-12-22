@@ -14,13 +14,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 
-from .ledger import Limits, connect, day_key, load_history
+from .ledger import ZONE_LABEL, Limits, clock_text, connect, day_key, load_history
 
 CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 
 def _t(ts: Optional[float]) -> str:
-    return time.strftime("%H:%M", time.gmtime(ts)) if ts else ""
+    return clock_text(ts) if ts else ""
 
 
 def render(db_path: str, limits: Limits, *, now: Optional[float] = None, days: int = 30) -> str:
@@ -40,7 +40,7 @@ def render(db_path: str, limits: Limits, *, now: Optional[float] = None, days: i
             row = conn.execute(
                 "SELECT * FROM trips WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1"
             ).fetchone()
-            status_line = f"今天（{today}，UTC）已看 {used} / {limits.day_pages} 页。"
+            status_line = f"今天（{today}，{ZONE_LABEL}）已看 {used} / {limits.day_pages} 页。"
             if row is not None:
                 idle_end = row["last_active_at"] + limits.idle_seconds
                 time_end = row["started_at"] + limits.trip_seconds
@@ -72,7 +72,7 @@ def render(db_path: str, limits: Limits, *, now: Optional[float] = None, days: i
         ".b{color:#a33}.s{color:#555}</style></head><body>",
         "<h1>他逛过的地方</h1>",
         f"<p class='s'>{esc(status_line)}</p>",
-        f"<p class='s'>时间都是 UTC。一趟最多 {limits.trip_pages} 页或 {limits.trip_minutes:g} 分钟，"
+        f"<p class='s'>时间都是{esc(ZONE_LABEL)}。一趟最多 {limits.trip_pages} 页或 {limits.trip_minutes:g} 分钟，"
         f"{limits.idle_minutes:g} 分钟没动静算下一趟；一天最多 {limits.day_pages} 页。地址去掉了问号后面的部分，不存网页正文。</p>",
     ]
     if not history["days"]:

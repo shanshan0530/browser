@@ -7,7 +7,7 @@
 * 一趟：某个入口第一次动浏览器时开始。一趟最多开 8 页、最长 15 分钟，先到先收工。
 * 10 分钟没动静，这一趟就算完了；之后再动就是下一趟。
 * 因为到了上限收工的那个入口，要歇够 10 分钟才能开下一趟（别的入口不受影响）。
-* 一天（UTC）三个入口合起来最多开 24 页。
+* 一天三个入口合起来最多开 24 页。"一天"和所有给人看的时间都按 HANDS_TIMEZONE 算，默认洛杉矶时间。
 * 有一趟在进行时，浏览器归这一趟的入口用；别的入口来，告诉它"正在外面看东西，等一下"。
 * 只有"开新网页"算页数；读字、翻页、截图不算，但算"有动静"。
 * 清单只存时间、网站、标题、去掉问号后面部分的地址、停的原因，不存正文。
@@ -15,13 +15,16 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Callable, Iterator, Optional
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 CAP_CODES = ("pages", "minutes", "day")
 
@@ -55,12 +58,33 @@ CREATE INDEX IF NOT EXISTS visits_trip ON visits(trip_id);
 """
 
 
+DEFAULT_TIMEZONE = "America/Los_Angeles"
+
+
+def _load_zone(raw: Optional[str]) -> tuple[ZoneInfo, str]:
+    """时区和它给人看的叫法。写错了就用默认的，不能因为这个让浏览器起不来。"""
+    name = (raw or "").strip() or DEFAULT_TIMEZONE
+    try:
+        zone = ZoneInfo(name)
+    except Exception:  # noqa: BLE001 - 名字不认得、格式不对都算写错
+        print(f"[hands] HANDS_TIMEZONE 不认得，改用 {DEFAULT_TIMEZONE}", flush=True)
+        name, zone = DEFAULT_TIMEZONE, ZoneInfo(DEFAULT_TIMEZONE)
+    return zone, "洛杉矶时间" if name == DEFAULT_TIMEZONE else f"{name} 时间"
+
+
+ZONE, ZONE_LABEL = _load_zone(os.environ.get("HANDS_TIMEZONE"))
+
+
 def day_key(ts: float) -> str:
-    return time.strftime("%Y-%m-%d", time.gmtime(ts))
+    return datetime.fromtimestamp(ts, ZONE).strftime("%Y-%m-%d")
+
+
+def clock_text(ts: float) -> str:
+    return datetime.fromtimestamp(ts, ZONE).strftime("%H:%M")
 
 
 def hhmm(ts: float) -> str:
-    return time.strftime("%H:%M", time.gmtime(ts)) + " UTC"
+    return f"{ZONE_LABEL} {clock_text(ts)}"
 
 
 def strip_query(url: str, limit: int = 300) -> str:
@@ -289,8 +313,8 @@ class Ledger:
             if used_today >= lim.day_pages:
                 self._end(db, trip, now, "day")
                 raise Refused(
-                    f"今天（UTC）已经看了 {used_today} 页，到上限 {lim.day_pages} 页了，先收工；"
-                    "明天 00:00 UTC 以后再来。",
+                    f"今天（{ZONE_LABEL}）已经看了 {used_today} 页，到上限 {lim.day_pages} 页了，先收工；"
+                    "过了那边的半夜 12 点再来。",
                     "day",
                 )
             if trip.pages >= lim.trip_pages:
@@ -345,7 +369,8 @@ class Ledger:
             used = self._day_pages(db, now)
         lim = self.limits
         out = {
-            "today_utc": day_key(now),
+            "today": day_key(now),
+            "timezone": ZONE.key,
             "day_pages_used": used,
             "day_pages_max": lim.day_pages,
             "trip_pages_max": lim.trip_pages,
@@ -359,7 +384,7 @@ class Ledger:
             if now < min(idle_end, time_end):
                 out["in_use_by"] = trip.entry
                 out["trip_pages_used"] = trip.pages
-                out["trip_started_utc"] = hhmm(trip.started_at)
+                out["trip_started"] = hhmm(trip.started_at)
         return out
 
 

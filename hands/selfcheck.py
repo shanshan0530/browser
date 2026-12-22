@@ -33,6 +33,34 @@ def _user(uid: int) -> str:
         return str(uid)
 
 
+def _env_names(pid: int, uid: int) -> list[str]:
+    """进程的环境变量名。Docker 默认不给 root 看别的用户的，所以换成那个用户的身份去读。"""
+    read_end, write_end = os.pipe()
+    child = os.fork()
+    if child == 0:
+        code = 1
+        try:
+            os.close(read_end)
+            if os.geteuid() == 0 and uid != 0:
+                os.setgroups([])
+                os.setgid(os.stat(f"/proc/{pid}").st_gid)
+                os.setuid(uid)
+            with open(f"/proc/{pid}/environ", "rb") as fh:
+                names = [item.split(b"=", 1)[0] for item in fh.read().split(b"\0") if item]
+            with os.fdopen(write_end, "wb") as out:
+                out.write(b"\n".join(names))
+            code = 0
+        finally:
+            os._exit(code)
+    os.close(write_end)
+    with os.fdopen(read_end, "rb") as fh:
+        data = fh.read()
+    _, status = os.waitpid(child, 0)
+    if status != 0 or not data:
+        raise OSError("没有权限")
+    return data.decode("utf-8", "replace").split("\n")
+
+
 def _listening():
     out = []
     for table, size in (("/proc/net/tcp", 8), ("/proc/net/tcp6", 32)):
@@ -46,9 +74,11 @@ def _listening():
                 continue
             addr, port = cols[1].split(":")
             port = int(port, 16)
-            loopback = addr in ("0100007F", "00000000000000000000000001000000") or addr.endswith("0100007F")
+            # 整个 127.x 都是本机。Docker 自带的域名解析就听在 127.0.0.11 上，不算对外。
+            v4 = addr if len(addr) == 8 else (addr[24:] if addr.startswith("0000000000000000FFFF0000") else "")
+            loopback = v4.endswith("7F") or addr == "00000000000000000000000001000000"
             anyaddr = set(addr) == {"0"}
-            out.append((port, "127.0.0.1" if loopback else ("0.0.0.0/::" if anyaddr else "其他地址")))
+            out.append((port, "只有本机" if loopback else ("0.0.0.0/::" if anyaddr else "其他地址")))
     return sorted(set(out))
 
 
@@ -69,16 +99,17 @@ def main() -> int:
             if uid == 0:
                 ok = False
             if is_mcp and "hands.launch" not in cmd:
-                mains.append(pid)
+                mains.append((pid, uid))
     if not mains:
         print("没找到 main.py 进程")
         ok = False
     print("== MCP 进程的环境变量（只看名字）==")
-    for pid in mains:
+    for pid, uid in mains:
         try:
-            names = [item.split(b"=", 1)[0].decode() for item in open(f"/proc/{pid}/environ", "rb").read().split(b"\0") if item]
+            names = _env_names(pid, uid)
         except OSError as exc:
             print(f"读不到：{exc}")
+            ok = False
             continue
         bad = [n for n in names if n in NEVER]
         print("带了口令类变量：" + "、".join(bad) if bad else "没有 MCP_TOKEN、VNC_PASSWORD、VNC_USERNAME")
@@ -86,7 +117,7 @@ def main() -> int:
     print("== 在听的端口 ==")
     for port, where in _listening():
         flag = ""
-        if where != "127.0.0.1" and port not in PUBLIC_OK:
+        if where != "只有本机" and port not in PUBLIC_OK:
             flag = "  <- 不该对外"
             ok = False
         print(f"{port}: {where}{flag}")

@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import socket
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -356,9 +357,32 @@ async def _route(route, request) -> None:
 _starting: Optional[asyncio.Future] = None
 
 
+def _clear_foreign_lock() -> None:
+    """上一个容器留下的占用锁要清掉，不然 Chrome 以为资料夹还被"另一台电脑"用着，永远起不来。
+
+    Chrome 的锁写着"主机名-进程号"。重新部署会换新容器、换主机名，旧锁却跟着 /data 卷留下来
+    （强杀和正常停都会留）。主机名是自己的就不动：同一个容器里 Chrome 自己会判断进程还在不在。
+    放在每次启动浏览器前做，不放 start.sh：滚动部署时旧容器可能在新容器起来之后才停。
+    """
+    lock = PROFILE_DIR / "SingletonLock"
+    try:
+        owner = os.readlink(lock).rpartition("-")[0]
+    except OSError:
+        return
+    if owner == socket.gethostname():
+        return
+    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        try:
+            (PROFILE_DIR / name).unlink()
+        except OSError:
+            pass
+    print("[browser] 清掉了上一个容器留下的资料夹占用锁", flush=True)
+
+
 async def _start_browser() -> Page:
     global _playwright, _context
     await _cleanup()
+    _clear_foreign_lock()
     if PROXY.port is None:
         PROXY.start()
     _playwright = await async_playwright().start()
@@ -457,7 +481,9 @@ def _explain(exc: BaseException, events, url: str) -> str:
     for code, meaning in table:
         if code in text:
             return meaning
-    return (text.splitlines() or ["出错了"])[0][:200]
+    # Playwright 的原话会带上整个网址；这句话要进清单，问号后面的部分不能跟进去。
+    line = re.sub(r"\s*(\bat\s+)?\b[a-z][a-z0-9+.\-]*://\S*", "", (text.splitlines() or [""])[0], flags=re.I)
+    return line[:200] or "出错了"
 
 
 def _block_summary(events) -> str:

@@ -377,7 +377,7 @@ def group_a(out_dir: str) -> dict:
             err, text, _ = tg.call("navigate", url=f"http://hidden.test/x{i}")
         rep.check("今天第 24 页（tg 这一趟第 8 页）", not err and "今天第 24/24 页" in text, text)
         err, text, _ = tg.call("navigate", url="http://hidden.test/x6")
-        rep.check("第 25 页被拦：一天 24 页（isError）", err and "今天（UTC）已经看了 24 页" in text, text)
+        rep.check("第 25 页被拦：一天 24 页（isError）", err and "今天（洛杉矶时间）已经看了 24 页" in text, text)
 
         html = visits_html()
         with open(os.path.join(out_dir, "visits-A.html"), "w", encoding="utf-8") as fh:

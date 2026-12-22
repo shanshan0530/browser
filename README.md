@@ -32,11 +32,13 @@ BLOCKED_NETWORKS=
 PROFILE_DIR=
 # Chrome 沙盒：auto（默认，能开就开，开不了写原因）、on（开不了就不启动）、off。
 CHROME_SANDBOX=auto
-# 上限（默认值如下）：一趟 8 页或 15 分钟，10 分钟没动静算下一趟，一天（UTC）24 页。
+# 上限（默认值如下）：一趟 8 页或 15 分钟，10 分钟没动静算下一趟，一天 24 页。
 TRIP_MAX_PAGES=8
 TRIP_MAX_MINUTES=15
 TRIP_IDLE_MINUTES=10
 DAY_MAX_PAGES=24
+# "一天"从哪儿的半夜算起、清单上的时间按哪儿显示。默认她那边（洛杉矶）。
+HANDS_TIMEZONE=America/Los_Angeles
 ```
 
 ## 工具
@@ -67,7 +69,7 @@ DAY_MAX_PAGES=24
 - **上限**：服务器自己数，存在 `$DATA_DIR/hands/hands.sqlite3`，重启不清零。
 - **排队**：三个入口共用一个浏览器。一个入口在逛时，别的入口会收到"正在外面看东西，等一下"。
   入口名取请求头 `X-Browser-Entry`，没有就用 MCP 客户端的名字。
-- **逛过的清单**：`https://你的域名/visits`，用画面的用户名和密码，只读。只记时间（UTC）、网站、标题、
+- **逛过的清单**：`https://你的域名/visits`，用画面的用户名和密码，只读。只记时间（洛杉矶时间，`HANDS_TIMEZONE` 可改）、网站、标题、
   去掉问号后面部分的地址、停的原因，不存正文。
 - **权限**：nginx 以 root 起，MCP 和 Chrome 以普通用户 `browser` 跑，环境变量里不带口令；
   MCP（8081）、清单（8082）、noVNC（6080）、VNC（5900）都只听 127.0.0.1，外面只能经过 nginx 的 8080。
