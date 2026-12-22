@@ -58,15 +58,17 @@ def main() -> int:
     mains = []
     seen = set()
     for pid, uid, cmd in _procs():
-        if "main.py" in cmd or "hands.launch" in cmd or "/chrome" in cmd:
-            kind = "MCP" if ("main.py" in cmd or "hands.launch" in cmd) else ("Chrome 主进程" if "--type=" not in cmd else "Chrome 子进程")
+        # launch_server.py 是本地测试的启动器，线上看到的是 main.py。
+        is_mcp = any(name in cmd for name in ("main.py", "hands.launch", "launch_server.py"))
+        if is_mcp or "/chrome" in cmd:
+            kind = "MCP" if is_mcp else ("Chrome 主进程" if "--type=" not in cmd else "Chrome 子进程")
             key = (kind, _user(uid))
             if key not in seen:
                 print(f"{kind}: {key[1]}")
                 seen.add(key)
             if uid == 0:
                 ok = False
-            if "main.py" in cmd:
+            if is_mcp and "hands.launch" not in cmd:
                 mains.append(pid)
     if not mains:
         print("没找到 main.py 进程")

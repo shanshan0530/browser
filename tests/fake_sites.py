@@ -339,7 +339,10 @@ class _Handler(BaseHTTPRequestHandler):
         elif site == "slow.test":
             if parts.path == "/hang":
                 time.sleep(40)
-                self._send(200, page("终于", "<p>终于</p>"))
+                try:
+                    self._send(200, page("终于", "<p>终于</p>"))
+                except OSError:
+                    pass  # 浏览器早就不等了
                 return
             if parts.path == "/drip":
                 self.send_response(200)

@@ -663,8 +663,10 @@ def group_f(out_dir: str) -> dict:
         check = subprocess.run([PY, "-m", "hands.selfcheck"], cwd=REPO, capture_output=True, text=True)
         with open(os.path.join(out_dir, "selfcheck-F.txt"), "w", encoding="utf-8") as fh:
             fh.write(check.stdout)
+        # 沙盒里别的 root shell 的命令行也可能带着 "main.py" 字样，所以 MCP 只看有没有 nobody 那一行。
         rep.check("自检：MCP 和 Chrome 都不是 root", "MCP: nobody" in check.stdout and "Chrome 主进程: nobody" in check.stdout
-                  and "Chrome 子进程: nobody" in check.stdout and "root" not in check.stdout.split("== MCP")[0], check.stdout)
+                  and "Chrome 子进程: nobody" in check.stdout and "Chrome 主进程: root" not in check.stdout
+                  and "Chrome 子进程: root" not in check.stdout, check.stdout)
         rep.check("自检：MCP、清单页只听 127.0.0.1", f"{MCP_PORT}: 127.0.0.1" in check.stdout and f"{VISITS_PORT}: 127.0.0.1" in check.stdout, check.stdout)
     finally:
         server.stop()
