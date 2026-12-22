@@ -4,6 +4,7 @@ RUN apt-get update && apt-get install -y \
     apache2-utils \
     ca-certificates \
     gettext-base \
+    wget \
     fonts-liberation \
     fonts-noto-cjk \
     libasound2 \

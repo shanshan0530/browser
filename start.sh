@@ -35,7 +35,11 @@ export TMPDIR="$DATA_DIR/tmp"
 # 生成 noVNC 网页 Basic Auth 与内部 VNC 密码文件
 htpasswd -bc "$DATA_DIR/.htpasswd" "$VNC_USERNAME" "$VNC_PASSWORD" >/dev/null
 x11vnc -storepasswd "$VNC_PASSWORD" "$DATA_DIR/vnc.pass" >/dev/null
-chmod 600 "$DATA_DIR/.htpasswd" "$DATA_DIR/vnc.pass"
+chmod 600 "$DATA_DIR/vnc.pass"
+# Debian nginx 的 worker 以 www-data 运行，.htpasswd 必须让它读得到，
+# 否则所有走 auth_basic 的路径会整体 500（锁和页面一起挂）。
+chgrp www-data "$DATA_DIR/.htpasswd"
+chmod 640 "$DATA_DIR/.htpasswd"
 
 # 只替换 MCP_TOKEN，保留 nginx 自己的 $变量
 rm -f /etc/nginx/sites-enabled/default /etc/nginx/conf.d/default.conf
