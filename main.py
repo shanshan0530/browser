@@ -21,6 +21,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from hands import ledger as ledger_mod
 from hands import media, netguard, pagetext, visits_page
+from hands import outing as outing_mod
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -84,6 +85,8 @@ STATS: collections.Counter = collections.Counter()
 READER_JS = (Path(__file__).resolve().parent / "hands" / "reader.js").read_text(encoding="utf-8")
 # 小红书在这台上挡着，它的几个工具就不列出来；家里那台放开以后自动回来。
 XHS_TOOLS = POLICY.blocked_domain("www.xiaohongshu.com") is None
+# K96：自由活动的临时窗口。默认关着：关着时工具清单、security_status 和以前一字不差。
+FREE_OUTING_ENABLED = _env_flag("FREE_OUTING_ENABLED", False)
 
 CHROME_ARGS = [
     "--disable-dev-shm-usage",
@@ -162,10 +165,17 @@ def entry_of(ctx: Optional[Context]) -> str:
 
 def admit(ctx: Optional[Context]) -> tuple[str, ledger_mod.Trip]:
     entry = entry_of(ctx)
+    if entry == outing_mod.FREE_ENTRY:
+        # K96：自由活动只用自己的临时窗口，碰不到这个浏览器里开着的页面（聊天、她在画面里开的）。
+        raise ToolError("[已阻止] 自由活动只用自己的临时窗口（outing_open 这几样），不碰这个浏览器里开着的页面。")
     try:
-        return entry, LEDGER.admit(entry)
+        trip = LEDGER.admit(entry)
     except ledger_mod.Refused as exc:
         raise ToolError(str(exc)) from None
+    if _outing is not None:
+        # 别的入口能用了，说明自由活动那一趟已经过了（网关没来得及收）：临时窗口也关掉。
+        asyncio.ensure_future(_release_outing(_outing))
+    return entry, trip
 
 
 class Deadline:
@@ -575,8 +585,8 @@ async def _open_page(
     return "\n".join(lines)
 
 
-async def _extract(page: Page, deadline: Deadline) -> dict:
-    session = await _cdp_for(page)
+async def _extract(page: Page, deadline: Deadline, session=None) -> dict:
+    session = session or await _cdp_for(page)
     tree = await asyncio.wait_for(session.send("Page.getFrameTree"), 3)
     world = await asyncio.wait_for(
         session.send(
@@ -630,6 +640,7 @@ async def security_status(ctx: Context) -> str:
             "xhs_tools_listed": XHS_TOOLS,
             "tool_deadline_seconds": TOOL_DEADLINE,
             "your_entry": entry_of(ctx),
+            **({"outing_window_open": _outing is not None} if FREE_OUTING_ENABLED else {}),
             "usage": LEDGER.status(),
         },
         ensure_ascii=False,
@@ -865,6 +876,392 @@ async def get_url(ctx: Context) -> str:
             raise ToolError(f"[错误] get_url 失败: {exc}") from None
 
 
+# ── 自由活动的临时窗口（K96）────────────────────────────────────
+# 见 hands/outing.py。聊天用的那几样（navigate、read_page……）一点没变；这几样只认自由活动和这一趟的编号。
+
+_outing: Optional[outing_mod.Outing] = None
+_outing_start_lock: Optional[asyncio.Lock] = None
+
+
+def _outing_starter() -> asyncio.Lock:
+    global _outing_start_lock
+    if _outing_start_lock is None:
+        _outing_start_lock = asyncio.Lock()
+    return _outing_start_lock
+
+
+def _free_caller(ctx: Optional[Context]) -> tuple[str, str]:
+    entry = entry_of(ctx)
+    token = ""
+    if ctx is not None:
+        try:
+            request = ctx.request_context.request
+            if request is not None:
+                token = outing_mod.token_of(request.headers.get("x-browser-outing"))
+        except Exception:
+            token = ""
+    if entry != outing_mod.FREE_ENTRY or not token:
+        raise ToolError("[已阻止] 临时窗口只给自由活动用：要带 X-Browser-Entry: free 和这一趟的 X-Browser-Outing。")
+    return entry, token
+
+
+def _current(token: str) -> outing_mod.Outing:
+    outing = _outing
+    if outing is None or outing.token != token or outing.released:
+        raise ToolError("这一趟的临时窗口已经收好了（或者还没开）：要出门就重新从清单里挑一个站打开。")
+    return outing
+
+
+async def _quietly(awaitable, seconds: float = 5.0) -> None:
+    try:
+        await asyncio.wait_for(awaitable, seconds)
+    except Exception:
+        pass
+
+
+async def _release_outing(outing: outing_mod.Outing) -> None:
+    """当场收工：先记"收了"（之后的动作一律不认），再让出这一趟，最后把整个窗口关掉。不等锁。"""
+    global _outing
+    outing.released = True
+    if _outing is outing:
+        _outing = None
+    try:
+        LEDGER.release(outing.trip_id)
+    except Exception:
+        pass
+    # 关掉以后，还在半路的打开、读页会立刻报错退出，不会再拿着浏览器。
+    if outing.context is not None:
+        await _quietly(outing.context.close())
+    if outing.browser is not None:
+        await _quietly(outing.browser.close())
+    if outing.pw is not None:
+        await _quietly(outing.pw.stop())
+    outing.context = outing.browser = outing.pw = outing.page = outing.cdp = None
+
+
+async def _launch_outing(pw):
+    """不带资料夹的 Chrome：没有登录、没有以前的页面和缓存，和聊天那个浏览器不是一个进程。"""
+    options = dict(
+        headless=HEADLESS,
+        args=list(CHROME_ARGS),
+        proxy={"server": f"http://127.0.0.1:{PROXY.port}"},
+        timeout=12000,
+    )
+    if HEADLESS:
+        options["channel"] = "chromium"
+    mode = CHROME_SANDBOX
+    if mode != "off" and os.geteuid() != 0 and not (SANDBOX_STATE["enabled"] is False and mode != "on"):
+        try:
+            return await pw.chromium.launch(chromium_sandbox=True, **options)
+        except Exception:
+            if mode == "on":
+                raise
+    elif mode == "on":
+        raise RuntimeError("CHROME_SANDBOX=on，但这里开不了沙盒")
+    return await pw.chromium.launch(chromium_sandbox=False, **options)
+
+
+def _outing_route_handler(outing: outing_mod.Outing):
+    async def handle(route, request) -> None:
+        try:
+            url = request.url
+            if media.classify(url, request.resource_type):
+                STATS["media_blocked"] += 1
+                await route.abort("blockedbyclient")
+                return
+            frame = request.frame
+            try:
+                own = frame.page is outing.page
+                main_frame = frame is outing.page.main_frame
+            except Exception:
+                own, main_frame = False, False
+            host = urlparse(url).hostname or "" if url.startswith(("http://", "https://")) else ""
+            static = POLICY.static_reason(host) if host else None
+            reason, used = outing_mod.verdict(
+                method=request.method, url=url, navigation=request.is_navigation_request(),
+                main_frame=main_frame, own_page=own, expected=outing.expected, static_reason=static,
+            )
+            if used:
+                outing.expected = None
+            if reason:
+                STATS["requests_blocked"] += 1
+                outing.note_block(reason)
+                if static:
+                    BLOCKLOG.add(netguard.normalize_host(host), reason, "route")
+                # 跳转类的按"取消"挡：Chrome 不换成报错页，原来那页留着能读；别的按"被浏览器挡了"。
+                await route.abort("aborted" if request.is_navigation_request() else "blockedbyclient")
+                return
+            await route.continue_()
+        except Exception:
+            try:
+                await route.abort("blockedbyclient")
+            except Exception:
+                pass
+
+    return handle
+
+
+async def _close_ws(ws) -> None:
+    # 不连服务器：网页那头的 WebSocket 当场关掉，一个字都发不出去。
+    try:
+        await ws.close()
+    except Exception:
+        pass
+
+
+async def _start_outing(entry: str, token: str, deadline: Deadline) -> outing_mod.Outing:
+    global _outing
+    async with _outing_starter():
+        old = _outing
+        if old is not None and old.token == token and not old.released:
+            return old
+        if old is not None:
+            await _release_outing(old)
+        # 网关重启前没来得及收的那一趟（这个进程里已经没有窗口了）也当场收掉，再开新的一趟。
+        LEDGER.release_entry(entry)
+        try:
+            trip = LEDGER.admit(entry)
+        except ledger_mod.Refused as exc:
+            raise ToolError(str(exc)) from None
+        outing = outing_mod.Outing(token=token, entry=entry, trip_id=trip.id)
+        _outing = outing
+        try:
+            if PROXY.port is None:
+                PROXY.start()
+            await asyncio.wait_for(_open_window(outing), timeout=max(1.0, deadline.left(4.0)))
+        except Exception:
+            await _release_outing(outing)
+            raise ToolError("浏览器还在启动（临时窗口没起来），过几秒再试。") from None
+        if outing.released:
+            await _release_outing(outing)
+            raise ToolError("这一趟已经收工了，临时窗口关掉了。")
+        return outing
+
+
+async def _open_window(outing: outing_mod.Outing) -> None:
+    outing.pw = await async_playwright().start()
+    outing.browser = await _launch_outing(outing.pw)
+    outing.context = await outing.browser.new_context(
+        viewport={"width": 1280, "height": 900},
+        service_workers="block",
+        accept_downloads=False,
+        reduced_motion="reduce",
+    )
+    await outing.context.add_init_script(script=media.INIT_SCRIPT)
+    await outing.context.add_init_script(script=outing_mod.INIT_SCRIPT)
+    await outing.context.route("**/*", _outing_route_handler(outing))
+    await outing.context.route_web_socket(re.compile(".*"), _close_ws)
+    outing.page = await outing.context.new_page()
+
+    def popup(page) -> None:
+        if page is not outing.page:
+            STATS["popups_closed"] += 1
+            asyncio.ensure_future(_quietly(page.close()))
+
+    def moved(frame) -> None:
+        if outing.page is not None and frame == outing.page.main_frame and not outing.opening:
+            outing.moved = True
+
+    outing.context.on("page", popup)
+    outing.page.on("framenavigated", moved)
+
+
+async def _outing_open(
+    outing: outing_mod.Outing, url: str, *, deadline: Deadline, referer: Optional[str] = None
+) -> str:
+    """在临时窗口里开一页：先占一页的数，只让这一个地址进主框架，跳转以后的地址再查一遍。"""
+    page = outing.page
+    try:
+        ticket = LEDGER.reserve_page(outing.trip_id, outing.entry, url)
+    except ledger_mod.Refused as exc:
+        await _release_outing(outing)
+        raise ToolError(str(exc)) from None
+    counts = (
+        f"这一趟第 {ticket.trip_page}/{LIMITS.trip_pages} 页，今天第 {ticket.day_page}/{LIMITS.day_pages} 页"
+    )
+    outing.serial += 1
+    outing.opened = False
+    outing.moved = False
+    outing.reading = None
+    outing.cdp = None
+    outing.blocked = {}
+    outing.expected = url
+    outing.opening = True
+    mark = BLOCKLOG.mark()
+    status = 0
+    partial = False
+    try:
+        response = await page.goto(
+            url, wait_until="domcontentloaded", timeout=max(1000, deadline.left(2.5) * 1000), referer=referer
+        )
+        status = response.status if response is not None else 0
+    except PlaywrightTimeoutError:
+        partial = True
+        await _quietly(page.evaluate("window.stop()"), 2)
+    except Exception as exc:
+        if outing.released:
+            raise ToolError("这一趟已经收工了，临时窗口关掉了。") from None
+        reason = _explain(exc, BLOCKLOG.since(mark), url)
+        LEDGER.finish_page(ticket.visit_id, url=url, title="", status="没打开", note=reason)
+        raise ToolError(f"没打开：{reason}。（{counts}，没打开也算一次）") from None
+    finally:
+        outing.opening = False
+        outing.expected = None
+    if outing.released:
+        raise ToolError("这一趟已经收工了，临时窗口关掉了。")
+    final = page.url
+    final_host = _host(final)
+    late = None
+    if not final.startswith(("http://", "https://")):
+        late = "不是网页地址"
+    else:
+        late = POLICY.url_reason(final) or (
+            pagetext.action_text(kind) if (kind := pagetext.action_kind(final)) else None
+        ) or ("这是下载文件" if outing_mod.file_kind(final) else None)
+        if not late:
+            hit = [event for event in BLOCKLOG.since(mark) if event.host == final_host]
+            if hit:
+                late = hit[-1].reason
+    if late:
+        await _quietly(page.goto("about:blank", timeout=3000), 4)
+        LEDGER.finish_page(ticket.visit_id, url=final, title="", status="被挡", note=f"跳转后被挡：{late}")
+        raise ToolError(f"被挡：网页把浏览器转到了别处，{late}。没去，已经退回空白页。（{counts}）")
+    if partial and final in ("about:blank", ""):
+        LEDGER.finish_page(ticket.visit_id, url=url, title="", status="超时", note="15 秒内没打开")
+        raise ToolError(f"打开超时：{TOOL_DEADLINE:g} 秒内没打开，已经停下。（{counts}，没打开也算一次）")
+    title = await _title(page)
+    if status >= 400:
+        LEDGER.finish_page(ticket.visit_id, url=final, title=title, status=str(status), note="报错页")
+        raise ToolError(f"打开了，但这是报错页（状态码 {status}），不算看过。（{counts}）")
+    blocked = "；".join(f"{reason} {n} 个" for reason, n in outing.blocked.items())
+    LEDGER.finish_page(
+        ticket.visit_id, url=final, title=title, status=str(status or "部分"),
+        note="；".join(bit for bit in ("没加载完就停了" if partial else "", f"拦了 {blocked}" if blocked else "") if bit),
+    )
+    outing.opened = True
+    lines = [f"已打开：{title or '（没有标题）'}", f"地址：{final}", f"页：{outing.serial}"]
+    if final_host != _host(url) or final.rstrip("/") != url.rstrip("/"):
+        lines.append(f"（从 {url} 跳转过来）")
+    lines.append(f"状态码：{status or '未知'}" + ("；15 秒内没加载完，已经停下，内容可能不全" if partial else ""))
+    lines.append(counts + "。")
+    if blocked:
+        lines.append(f"临时窗口只读，发出去之前拦了：{blocked}。")
+    lines.append("接着用 outing_read 读字和链接。")
+    return "\n".join(lines)
+
+
+async def outing_open(ctx: Context, url: str) -> str:
+    """自由活动专用：在这一趟自己的临时窗口里打开一个网页（算一页）。没有临时窗口就先开一个干净的。"""
+    deadline = Deadline()
+    entry, token = _free_caller(ctx)
+    url = (url or "").strip()
+    reason = await POLICY.check_url(url, RESOLVER)
+    if not reason:
+        kind = pagetext.action_kind(url)
+        reason = pagetext.action_text(kind) if kind else ("这是下载文件，不去" if outing_mod.file_kind(url) else None)
+    if reason:
+        LEDGER.record_blocked(None, entry, url, reason)
+        raise ToolError(f"[已阻止] outing_open：{reason}")
+    outing = await _start_outing(entry, token, deadline)
+    try:
+        await asyncio.wait_for(outing.lock.acquire(), timeout=max(0.1, deadline.left(2.0)))
+    except asyncio.TimeoutError:
+        raise ToolError("浏览器正忙（上一个动作还没完），过几秒再试。") from None
+    try:
+        _current(token)
+        return await _outing_open(outing, url, deadline=deadline)
+    finally:
+        outing.lock.release()
+
+
+async def outing_read(ctx: Context, part: int = 1) -> str:
+    """自由活动专用：读临时窗口里这一页（和 read_page 一样分段，多一行"页：第几页"）。打开成功以前不能读。"""
+    deadline = Deadline()
+    _, token = _free_caller(ctx)
+    outing = _current(token)
+    part = int(part)
+    try:
+        await asyncio.wait_for(outing.lock.acquire(), timeout=max(0.1, deadline.left(2.0)))
+    except asyncio.TimeoutError:
+        raise ToolError("浏览器正忙（上一个动作还没完），过几秒再试。") from None
+    try:
+        _current(token)
+        if not outing.opened:
+            raise ToolError("这个临时窗口还没有打开成功的网页（报错页、没打开的不算）：先打开一页再读。")
+        if outing.moved:
+            raise ToolError("这一页打开以后自己换了地址，不算这一页了：重新打开再读。")
+        try:
+            LEDGER.touch(outing.trip_id)
+        except ledger_mod.Refused as exc:
+            await _release_outing(outing)
+            raise ToolError(str(exc)) from None
+        fresh = outing.fresh_reading()
+        if part > 1 and not fresh:
+            raise ToolError("页面已经变了，先 outing_read（part=1）重新读。")
+        if part <= 1 or not fresh:
+            try:
+                if outing.cdp is None:
+                    outing.cdp = await outing.context.new_cdp_session(outing.page)
+                raw = await _extract(outing.page, deadline, outing.cdp)
+            except ToolError:
+                raise
+            except Exception as exc:
+                if outing.released:
+                    raise ToolError("这一趟已经收工了，临时窗口关掉了。") from None
+                raise ToolError(f"读这一页出错了：{_explain(exc, [], outing.page.url)}") from None
+            if outing.released or outing.moved:
+                raise ToolError("这一页读到一半变了（或者收工了），不算。")
+            outing.reading = pagetext.build(raw, POLICY, outing=True, page_tag=f"页：{outing.serial}")
+            outing.reading_serial = outing.serial
+        total = len(outing.reading.parts)
+        if part < 1 or part > total:
+            raise ToolError(f"没有第 {part} 段，这一页一共 {total} 段。")
+        return outing.reading.parts[part - 1]
+    finally:
+        outing.lock.release()
+
+
+async def outing_link(ctx: Context, number: int, expect: str = "") -> str:
+    """自由活动专用：打开临时窗口里刚读的这一页列出的第 number 个链接（算一页）。
+    expect 是网关核过的那个地址，对不上就不开。换页以后旧编号作废。"""
+    deadline = Deadline()
+    entry, token = _free_caller(ctx)
+    outing = _current(token)
+    try:
+        await asyncio.wait_for(outing.lock.acquire(), timeout=max(0.1, deadline.left(2.0)))
+    except asyncio.TimeoutError:
+        raise ToolError("浏览器正忙（上一个动作还没完），过几秒再试。") from None
+    try:
+        _current(token)
+        if not outing.opened or not outing.fresh_reading():
+            raise ToolError("这一页还没读过（或者已经换页了），编号对不上：先 outing_read 重新读。")
+        url = outing.reading.links.get(int(number))
+        if not url:
+            raise ToolError(f"这一页没有编号 {number} 的链接（有编号的一共 {len(outing.reading.links)} 个）。")
+        if expect and not outing_mod.same_address(expect, url):
+            raise ToolError("[已阻止] outing_link：编号和网关核过的地址对不上，没开。")
+        reason = await POLICY.check_url(url, RESOLVER)
+        if not reason:
+            kind = pagetext.action_kind(url)
+            reason = pagetext.action_text(kind) if kind else ("这是下载文件，不去" if outing_mod.file_kind(url) else None)
+        if reason:
+            LEDGER.record_blocked(outing.trip_id, entry, url, reason)
+            raise ToolError(f"[已阻止] outing_link：{reason}")
+        return await _outing_open(outing, url, deadline=deadline, referer=outing.reading.url)
+    finally:
+        outing.lock.release()
+
+
+async def outing_end(ctx: Context) -> str:
+    """自由活动专用：这一趟当场收工，关掉临时窗口，把浏览器让出来（不等 10 分钟）。收过了再收也没事。"""
+    _, token = _free_caller(ctx)
+    outing = _outing
+    if outing is None or outing.token != token:
+        return "这一趟的临时窗口已经收好了。"
+    await _release_outing(outing)
+    return "收好了：临时窗口关掉了，浏览器让出来了。"
+
+
 # ── 小红书专用工具（小红书被挡时不列出来）────────────────────────
 
 XHS_FEED_JS = """
@@ -1049,6 +1446,10 @@ async def comment_xhs_note(ctx: Context, text: str) -> str:
 
 if XHS_TOOLS:
     for _tool in (read_xhs_feed, read_xhs_note, like_xhs_note, comment_xhs_note):
+        mcp.tool()(_tool)
+
+if FREE_OUTING_ENABLED:
+    for _tool in (outing_open, outing_read, outing_link, outing_end):
         mcp.tool()(_tool)
 
 

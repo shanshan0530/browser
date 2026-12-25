@@ -52,6 +52,7 @@ CATEGORY_TEXT = {
     "pay": "付款购物类",
     "blocked": "被挡的网站或内网",
     "scheme": "不是网页的地址",
+    "file": "下载文件",
 }
 
 
@@ -151,7 +152,10 @@ def classify_link(href: str, policy: Policy) -> Optional[str]:
     return None
 
 
-def build(raw: dict, policy: Policy, part_tokens: int = PART_TOKENS) -> Reading:
+def build(raw: dict, policy: Policy, part_tokens: int = PART_TOKENS, *, outing: bool = False,
+          page_tag: str = "") -> Reading:
+    """outing=True 是自由活动的临时窗口（K96）：下载文件的链接也不给编号，每段多标一行 page_tag（第几页）。
+    不传这两个参数时，排出来的字和以前一字不差。"""
     url = raw.get("url") or ""
     title = _clean_label(raw.get("title") or "", 200)
     page_base = _strip_fragment(url)
@@ -169,6 +173,10 @@ def build(raw: dict, policy: Policy, part_tokens: int = PART_TOKENS) -> Reading:
             numbers[index] = None  # 页内跳转
             continue
         category = classify_link(href, policy)
+        if not category and outing:
+            from .outing import file_kind
+
+            category = "file" if file_kind(href) else None
         if category:
             numbers[index] = None
             skipped[category] = skipped.get(category, 0) + 1
@@ -272,7 +280,8 @@ def build(raw: dict, policy: Policy, part_tokens: int = PART_TOKENS) -> Reading:
     total = len(chunks)
     parts: list[str] = []
     for i, chunk in enumerate(chunks, 1):
-        out = [HEADER, f"标题：{title or '（没有标题）'}", f"地址：{_short_url(url, 300)}", f"第 {i}/{total} 段", ""]
+        out = [HEADER, f"标题：{title or '（没有标题）'}", f"地址：{_short_url(url, 300)}",
+               *([page_tag] if page_tag else []), f"第 {i}/{total} 段", ""]
         out.extend(chunk)
         seen: list[int] = []
         for line in chunk:
@@ -307,6 +316,7 @@ def build(raw: dict, policy: Policy, part_tokens: int = PART_TOKENS) -> Reading:
             HEADER,
             f"标题：{title or '（没有标题）'}",
             f"地址：{_short_url(url, 300)}",
+            *([page_tag] if page_tag else []),
             "",
             "这一页没读到看得见的字（可能全是图片，或者要等脚本加载）。可以 screenshot 看看，或者等一下再读。",
         ]
