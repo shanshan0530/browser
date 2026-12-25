@@ -1139,15 +1139,12 @@ async def _outing_open(
         note="；".join(bit for bit in ("没加载完就停了" if partial else "", f"拦了 {blocked}" if blocked else "") if bit),
     )
     outing.opened = True
-    lines = [f"已打开：{title or '（没有标题）'}", f"地址：{final}", f"页：{outing.serial}"]
-    if final_host != _host(url) or final.rstrip("/") != url.rstrip("/"):
-        lines.append(f"（从 {url} 跳转过来）")
-    lines.append(f"状态码：{status or '未知'}" + ("；15 秒内没加载完，已经停下，内容可能不全" if partial else ""))
-    lines.append(counts + "。")
-    if blocked:
-        lines.append(f"临时窗口只读，发出去之前拦了：{blocked}。")
-    lines.append("接着用 outing_read 读字和链接。")
-    return "\n".join(lines)
+    # 回 JSON：网页上的字（标题）只在字段值里，网页没法冒充这几行的格式。
+    return json.dumps({
+        "outing": "opened", "page": outing.serial, "title": title, "url": final,
+        "from": url if (final_host != _host(url) or final.rstrip("/") != url.rstrip("/")) else "",
+        "status": status, "partial": partial, "counts": counts + "。", "blocked": dict(outing.blocked),
+    }, ensure_ascii=False)
 
 
 async def outing_open(ctx: Context, url: str) -> str:
@@ -1213,10 +1210,19 @@ async def outing_read(ctx: Context, part: int = 1) -> str:
                 raise ToolError("这一页读到一半变了（或者收工了），不算。")
             outing.reading = pagetext.build(raw, POLICY, outing=True, page_tag=f"页：{outing.serial}")
             outing.reading_serial = outing.serial
-        total = len(outing.reading.parts)
+        reading = outing.reading
+        total = len(reading.parts)
         if part < 1 or part > total:
             raise ToolError(f"没有第 {part} 段，这一页一共 {total} 段。")
-        return outing.reading.parts[part - 1]
+        chunk = reading.chunks[part - 1]
+        # 回 JSON：正文一行一项，链接单独列，网页的字没法冒充"这一段里的链接"那几行。
+        return json.dumps({
+            "outing": "read", "page": outing.serial, "title": reading.title, "url": reading.url,
+            "part": part, "parts": total, "lines": chunk["lines"],
+            "links": [{"n": n, "label": reading.labels.get(n, ""), "url": reading.links[n]} for n in chunk["links"]],
+            "skipped": dict(reading.skipped) if part == 1 else {},
+            "truncated": bool(reading.truncated and part == total),
+        }, ensure_ascii=False)
     finally:
         outing.lock.release()
 

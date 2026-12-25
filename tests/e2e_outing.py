@@ -54,6 +54,26 @@ def token() -> str:
     return uuid.uuid4().hex
 
 
+def as_json(text: str) -> dict:
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def body(text: str) -> str:
+    return "\n".join(as_json(text).get("lines") or [])
+
+
+def links(text: str) -> dict[str, int]:
+    return {link["url"]: link["n"] for link in as_json(text).get("links") or []}
+
+
+def number(text: str, suffix: str) -> int | None:
+    return next((n for url, n in links(text).items() if url.endswith(suffix)), None)
+
+
 def sink_hits() -> list[str]:
     return [h["method"] + " " + h["path"] for h in fake_sites.hits("museum.test", "/sink")]
 
@@ -104,16 +124,20 @@ def group_o(out_dir: str) -> dict:
         err, text, _ = free.call("outing_read")
         rep.check("还没打开就读：拒（isError），不是聊天那页", err and "蓝莓约定" not in text, text)
         err, text, _ = free.call("outing_open", url="http://museum.test/")
-        rep.check("临时窗口打开清单上的站（第 1 页）", not err and "安静博物馆" in text and "页：1" in text, text)
+        opened = as_json(text)
+        rep.check("临时窗口打开清单上的站（第 1 页），回的是 JSON",
+                  not err and opened.get("title") == "安静博物馆" and opened.get("page") == 1 and opened.get("status") == 200, text)
         err, page_text, _ = free.call("outing_read")
-        rep.check("读到博物馆的正文，标着第几页", not err and "K96MUSEUM" in page_text and "页：1" in page_text, page_text[:300])
+        read = as_json(page_text)
+        rep.check("读到博物馆的正文，标着第几页", not err and "K96MUSEUM" in body(page_text) and read.get("page") == 1
+                  and read.get("url") == "http://museum.test/", page_text[:300])
         rep.check("临时窗口里没有聊天那页的字", "蓝莓约定" not in page_text and "K96CHATDRAFT" not in page_text)
-        links = e2e.links_of(page_text)
-        rep.check("同站和别的站的链接有编号", any(u.endswith("/hall/1") for u in links) and "http://garden.test/" in links, links)
+        found = links(page_text)
+        rep.check("同站和别的站的链接有编号", any(u.endswith("/hall/1") for u in found) and "http://garden.test/" in found, found)
         rep.check("登录、下载、写信的链接没编号",
-                  not any(k in u for u in links for k in ("login", ".pdf", "mailto")), links)
-        rep.check("说明里写着另有下载文件、登录、不是网页的链接没给编号",
-                  "下载文件" in page_text and "登录注册类" in page_text and "不是网页的地址" in page_text, page_text[-300:])
+                  not any(k in u for u in found for k in ("login", ".pdf", "mailto")), found)
+        rep.check("另附没编号的链接：下载文件、登录、不是网页的地址",
+                  {"file", "login", "scheme"} <= set(read.get("skipped") or {}), read.get("skipped"))
 
         err, text, _ = free.call("outing_open", url="http://chat.test/cookie")
         rep.check("临时窗口没带聊天那边的饼干", not err, text)
@@ -125,11 +149,11 @@ def group_o(out_dir: str) -> dict:
                   len(fake_sites.hits("chat.test", "/cached")) == before + 1, fake_sites.hits("chat.test", "/cached"))
         free.call("outing_open", url="http://museum.test/ls-echo")
         err, text, _ = free.call("outing_read")
-        rep.check("临时窗口读不到聊天那边写的本地存储", not err and "空的" in text and "蓝莓约定" not in text, text[:300])
+        rep.check("临时窗口读不到聊天那边写的本地存储", not err and "空的" in body(text) and "蓝莓约定" not in text, text[:300])
 
         # ── 只读：网页自己想发的东西，发出去之前就拦 ──
         err, text, _ = free.call("outing_open", url="http://museum.test/form-auto")
-        rep.check("会自己提交表单的页能打开", not err and "留言簿" in text, text)
+        rep.check("会自己提交表单的页能打开", not err and as_json(text).get("title") == "留言簿", text)
         time.sleep(2.5)
         hits = sink_hits()
         rep.check("表单 POST、GET 提交、fetch 的 POST/PUT、XHR POST、sendBeacon、WebSocket、iframe、弹窗、脚本跳转、"
@@ -137,23 +161,25 @@ def group_o(out_dir: str) -> dict:
         posts = [h for h in fake_sites.LOG if h["method"] not in ("GET", "HEAD") and h["site"] in ("museum.test", "garden.test", "chat.test")]
         rep.check("三个假站一个非 GET 请求都没收到", not posts, posts)
         err, text, _ = free.call("outing_read")
-        rep.check("拦完还在原来那页（第 5 页），没被网页带走", not err and "留言簿" in text and "页：5" in text, text[:200])
+        rep.check("拦完还在原来那页（第 5 页），没被网页带走",
+                  not err and "K96FORM" in body(text) and as_json(text).get("page") == 5, text[:200])
 
         # ── 编号只认这一页 ──
         free.call("outing_open", url="http://museum.test/")
         err, page_text, _ = free.call("outing_read")
-        hall = e2e.number_for(page_text, "/hall/1")
+        hall = number(page_text, "/hall/1")
         err, text, _ = free.call("outing_link", number=hall, expect="http://museum.test/somewhere-else")
         rep.check("编号和网关核过的地址对不上：不开（isError）", err and "对不上" in text, text)
         err, text, _ = free.call("outing_link", number=hall, expect="http://museum.test/hall/1")
-        rep.check("对得上就开（第 7 页）", not err and "第1展厅" in text and "页：7" in text, text)
+        rep.check("对得上就开（第 7 页）", not err and as_json(text).get("title") == "第1展厅" and as_json(text).get("page") == 7, text)
         err, text, _ = free.call("outing_link", number=hall)
         rep.check("换页以后旧编号作废（isError）", err and "编号对不上" in text, text)
         err, text, _ = free.call("outing_read")
-        garden = e2e.number_for(text, "/go-garden")
+        garden = number(text, "/go-garden")
         err, text, _ = free.call("outing_link", number=garden)
-        rep.check("跳转到别的站：开了，标着是从哪儿跳过来的（网关再核一遍）",
-                  not err and "garden.test/redirected" in text and "跳转过来" in text, text)
+        rep.check("跳转到别的站：开了，回的是跳转以后的地址和从哪儿来（网关再核一遍）",
+                  not err and as_json(text).get("url") == "http://garden.test/redirected"
+                  and as_json(text).get("from") == "http://museum.test/go-garden", text)
         err, text, _ = free.call("outing_open", url="http://museum.test/login")
         rep.check("登录页：不去（isError）", err and "登录" in text, text)
         err, text, _ = free.call("outing_open", url="http://museum.test/download.zip")
@@ -168,7 +194,7 @@ def group_o(out_dir: str) -> dict:
         err, text, _ = free.call("outing_open", url="http://museum.test/blank")
         rep.check("空白页能打开", not err, text)
         err, text, _ = free.call("outing_read")
-        rep.check("空白页读不到字", not err and "没读到看得见的字" in text, text)
+        rep.check("空白页读不到字（正文一行都没有）", not err and as_json(text).get("lines") == [], text)
 
         # ── 当场让出来 ──
         err, text, _ = chat.call("navigate", url="http://museum.test/hall/3")
@@ -208,11 +234,11 @@ def group_o(out_dir: str) -> dict:
         err, text, _ = second.call("outing_read")
         rep.check("新的一趟没打开就读：拒（isError）", err, text)
         err, text, _ = second.call("outing_open", url="http://museum.test/")
-        rep.check("新的一趟从第 1 页起", not err and "页：1" in text, text)
+        rep.check("新的一趟从第 1 页起", not err and as_json(text).get("page") == 1, text)
         err, text, _ = OutingClient(t1).call("outing_read")
         rep.check("上一趟的编号认不得这个新窗口（isError）", err, text)
         err, text, _ = OutingClient(token()).call("outing_open", url="http://museum.test/hall/2")
-        rep.check("网关换了一趟（新编号）：旧窗口当场关掉，开新的", not err and "页：1" in text, text)
+        rep.check("网关换了一趟（新编号）：旧窗口当场关掉，开新的", not err and as_json(text).get("page") == 1, text)
         err, text, _ = second.call("outing_read")
         rep.check("被换掉的那一趟什么都做不了（isError）", err, text)
 

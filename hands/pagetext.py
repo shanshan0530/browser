@@ -134,6 +134,9 @@ class Reading:
     links: dict[int, str] = field(default_factory=dict)
     skipped: dict[str, int] = field(default_factory=dict)
     truncated: bool = False
+    # K96：同一份内容的结构化样子（每段的正文行、这一段里的链接编号；链接的字），给临时窗口回 JSON 用。
+    chunks: list[dict] = field(default_factory=list)
+    labels: dict[int, str] = field(default_factory=dict)
 
 
 def classify_link(href: str, policy: Policy) -> Optional[str]:
@@ -279,6 +282,7 @@ def build(raw: dict, policy: Policy, part_tokens: int = PART_TOKENS, *, outing: 
 
     total = len(chunks)
     parts: list[str] = []
+    structured: list[dict] = []
     for i, chunk in enumerate(chunks, 1):
         out = [HEADER, f"标题：{title or '（没有标题）'}", f"地址：{_short_url(url, 300)}",
                *([page_tag] if page_tag else []), f"第 {i}/{total} 段", ""]
@@ -289,6 +293,7 @@ def build(raw: dict, policy: Policy, part_tokens: int = PART_TOKENS, *, outing: 
                 n = int(n)
                 if n in links and n not in seen:
                     seen.append(n)
+        structured.append({"lines": list(chunk), "links": list(seen)})
         if seen:
             out.append("")
             out.append("这一段里的链接（用 open_link 加编号打开）：")
@@ -326,4 +331,5 @@ def build(raw: dict, policy: Policy, part_tokens: int = PART_TOKENS, *, outing: 
             out.extend(video_lines)
         parts.append("\n".join(out))
 
-    return Reading(url=url, title=title, parts=parts, links=links, skipped=skipped, truncated=bool(raw.get("truncated")))
+    return Reading(url=url, title=title, parts=parts, links=links, skipped=skipped, truncated=bool(raw.get("truncated")),
+                   chunks=structured or [{"lines": [], "links": []}], labels=labels)
