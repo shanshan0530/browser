@@ -35,7 +35,24 @@ class TestResolver(netguard.Resolver):
         return netguard.normalize_host(host) in self._trusted
 
 
+def use_headless_shell() -> None:
+    """HANDS_TEST_SHELL=1：完整版 Chrome 在有的沙盒里一启动就崩（K96 那台：系统隔离下 crashpad 起不来），
+    这时改用同一版本 Chrome for Testing 自带的 headless shell。只去掉 channel，别的参数原样。"""
+    from playwright.async_api import BrowserType
+
+    for name in ("launch", "launch_persistent_context"):
+        real = getattr(BrowserType, name)
+
+        async def patched(self, *args, _real=real, **kwargs):
+            kwargs.pop("channel", None)
+            return await _real(self, *args, **kwargs)
+
+        setattr(BrowserType, name, patched)
+
+
 def main() -> None:
+    if os.environ.get("HANDS_TEST_SHELL") == "1":
+        use_headless_shell()
     import main as app
 
     resolver = TestResolver(

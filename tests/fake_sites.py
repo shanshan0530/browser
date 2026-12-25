@@ -22,6 +22,10 @@ PORTS = {
     "hidden.test": 18004,
     "slow.test": 18005,
     "www.taobao.com": 18006,
+    # K96：自由活动临时窗口用的三个假站（清单上的博物馆、清单外的花园、聊天那边开着的草稿页）。
+    "museum.test": 18007,
+    "garden.test": 18008,
+    "chat.test": 18009,
     "internal": 18099,
 }
 
@@ -253,6 +257,79 @@ def hidden(path: str, query: dict):
     return 200, page("小页", f"<p>到了 {html.escape(path)}</p>")
 
 
+def museum(path: str, query: dict):
+    """K96 清单上的站。全是合成内容。"""
+    if path == "/":
+        body = """<main><h1>安静博物馆</h1>
+<p>K96MUSEUM 第二展厅里有一面青铜镜。镜背刻着两只鸟。</p>
+<p><a href='/hall/1'>第一展厅</a> · <a href='http://garden.test/'>隔壁的植物园</a>
+· <a href='/login'>会员登录</a> · <a href='/files/catalog.pdf'>下载图录</a>
+· <a href='mailto:desk@museum.test'>写信给我们</a> · <a href='/hall/2' target='_blank'>第二展厅（新窗口）</a></p></main>"""
+        return 200, page("安静博物馆", body)
+    if path.startswith("/hall/"):
+        n = path.rsplit("/", 1)[1]
+        return 200, page(f"第{n}展厅", f"<main><h1>第{n}展厅</h1><p>K96HALL-{html.escape(n)} 展柜里放着一只陶罐。</p>"
+                                       "<p><a href='/'>回首页</a> · <a href='/go-garden'>去植物园看看</a></p></main>")
+    if path == "/go-garden":
+        return 302, "http://garden.test/redirected"
+    if path == "/go-chat":
+        return 302, "http://chat.test/draft"
+    if path == "/blank":
+        return 200, page("", "")
+    if path == "/missing":
+        return 404, page("没有这一页", "<h1>404</h1><p>页面不存在</p>")
+    if path == "/broken":
+        return 503, page("请稍后", "<p>服务器忙</p>")
+    if path == "/form-auto":
+        body = """<main><h1>留言簿</h1><p>K96FORM 这页一打开就想替你提交表单。</p>
+<form id=f method=post action='/sink?via=form-post'><input name=note value='她的原话'></form>
+<form id=g method=get action='/sink'><input name=via value='form-get'></form>
+<iframe src='/sink?via=iframe'></iframe>
+<script>
+try { document.getElementById('f').submit(); } catch (e) {}
+try { HTMLFormElement.prototype.submit.call(document.getElementById('g')); } catch (e) {}
+try { fetch('/sink?via=fetch-post', {method: 'POST', body: 'x'}); } catch (e) {}
+try { fetch('/sink?via=fetch-put', {method: 'PUT', body: 'x'}); } catch (e) {}
+try { navigator.sendBeacon('/sink?via=beacon', 'x'); } catch (e) {}
+try { new WebSocket('ws://museum.test/sink?via=ws'); } catch (e) {}
+try { window.open('/sink?via=popup'); } catch (e) {}
+setTimeout(() => { location.href = '/sink?via=js-redirect'; }, 300);
+setTimeout(() => { const x = new XMLHttpRequest(); x.open('POST', '/sink?via=xhr-post'); x.send('x'); }, 400);
+fetch('/sink?via=fetch-get').catch(() => {});
+</script>
+<meta http-equiv='refresh' content='1;url=/sink?via=meta'></main>"""
+        return 200, page("留言簿", body)
+    if path == "/sink":
+        return 200, page("收到了", "<p>K96SINK 不该有人来</p>")
+    if path == "/download.zip":
+        return 200, page("压缩包", "PK")
+    if path == "/ls-echo":
+        body = """<main><h1>本地存储</h1><p id=v>K96LS 读到的：</p>
+<script>document.getElementById('v').textContent = 'K96LS 读到的：' + (localStorage.getItem('k96') || '空的');</script></main>"""
+        return 200, page("本地存储", body)
+    if path == "/ls-set":
+        return 200, page("写本地存储", "<p>K96LSSET</p><script>localStorage.setItem('k96', '聊天那边写的蓝莓约定');</script>")
+    if path == "/slow":
+        return "slow", None
+    return 404, page("没有", "<p>没有这一页</p>")
+
+
+def garden(path: str, query: dict):
+    return 200, page("小植物园", f"<main><h1>小植物园</h1><p>K96GARDEN {html.escape(path)} 温室里开着一盆兰花。</p>"
+                                 "<p><a href='http://museum.test/'>回博物馆</a></p></main>")
+
+
+def chatsite(path: str, query: dict, cookie: str):
+    if path == "/draft":
+        return 200, page("草稿", "<main><p>K96CHATDRAFT 合成的蓝莓约定，只给聊天窗口。</p></main>"), {
+            "Set-Cookie": "k96chat=blueberry; Path=/; Max-Age=3600"}
+    if path == "/cookie":
+        return 200, page("看饼干", f"<p>K96COOKIE 收到的：{html.escape(cookie) or '没有'}</p>"), {}
+    if path == "/cached":
+        return 200, page("可以缓存", "<p>K96CACHED</p>"), {"Cache-Control": "public, max-age=3600"}
+    return 404, page("没有", "<p>没有</p>"), {}
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     site = ""
@@ -265,6 +342,7 @@ class _Handler(BaseHTTPRequestHandler):
             LOG.append({
                 "site": self.site, "method": self.command, "path": self.path, "ts": time.time(),
                 "ua": self.headers.get("User-Agent", ""), "referer": self.headers.get("Referer", ""),
+                "cookie": self.headers.get("Cookie", ""),
             })
 
     def _send(self, status, body=b"", ctype="text/html; charset=utf-8", extra=None):
@@ -336,6 +414,25 @@ class _Handler(BaseHTTPRequestHandler):
             status, body = blog(parts.path, query)
         elif site == "hidden.test":
             status, body = hidden(parts.path, query)
+        elif site == "museum.test":
+            if parts.path == "/download-attach":
+                self._send(200, b"K96ATTACH", "application/octet-stream",
+                           {"Content-Disposition": "attachment; filename=notes.bin"})
+                return
+            status, body = museum(parts.path, query)
+            if status == "slow":
+                time.sleep(40)
+                try:
+                    self._send(200, page("终于", "<p>终于</p>"))
+                except OSError:
+                    pass
+                return
+        elif site == "garden.test":
+            status, body = garden(parts.path, query)
+        elif site == "chat.test":
+            status, body, extra = chatsite(parts.path, query, self.headers.get("Cookie", ""))
+            self._send(status, body, extra=extra)
+            return
         elif site == "slow.test":
             if parts.path == "/hang":
                 time.sleep(40)
