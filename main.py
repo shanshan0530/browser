@@ -81,6 +81,8 @@ BLOCKLOG = netguard.BlockLog()
 RESOLVER = netguard.Resolver()
 PROXY = netguard.FilterProxy(POLICY, RESOLVER, BLOCKLOG)
 LEDGER = ledger_mod.Ledger(str(HANDS_DIR / "hands.sqlite3"), LIMITS)
+# 临时窗口跟着旧进程消失，只收它留下的占用。
+LEDGER.release_entry(outing_mod.FREE_ENTRY)
 STATS: collections.Counter = collections.Counter()
 READER_JS = (Path(__file__).resolve().parent / "hands" / "reader.js").read_text(encoding="utf-8")
 # 小红书在这台上挡着，它的几个工具就不列出来；家里那台放开以后自动回来。
@@ -923,12 +925,15 @@ async def _release_outing(outing: outing_mod.Outing) -> None:
     """当场收工：先记"收了"（之后的动作一律不认），再让出这一趟，最后把整个窗口关掉。不等锁。"""
     global _outing
     outing.released = True
-    if _outing is outing:
-        _outing = None
     try:
         LEDGER.release(outing.trip_id)
     except Exception:
-        pass
+        # 保留原编号供下一次收尾，窗口仍要关，不能再读页。
+        failed = True
+    else:
+        failed = False
+        if _outing is outing:
+            _outing = None
     # 关掉以后，还在半路的打开、读页会立刻报错退出，不会再拿着浏览器。
     if outing.context is not None:
         await _quietly(outing.context.close())
@@ -937,6 +942,8 @@ async def _release_outing(outing: outing_mod.Outing) -> None:
     if outing.pw is not None:
         await _quietly(outing.pw.stop())
     outing.context = outing.browser = outing.pw = outing.page = outing.cdp = None
+    if failed:
+        raise ToolError("这一趟收尾没写成，浏览器还没让出来。")
 
 
 async def _launch_outing(pw):
