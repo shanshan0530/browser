@@ -1117,6 +1117,10 @@ async def _outing_open(
     if outing.released:
         raise ToolError("这一趟已经收工了，临时窗口关掉了。")
     final = page.url
+    # 15 秒都没打开（还停在空白页）：是超时，不是"转到了别处"。要先认这个，下面那句会把空白页当成"不是网页地址"。
+    if partial and final in ("about:blank", ""):
+        LEDGER.finish_page(ticket.visit_id, url=url, title="", status="超时", note="15 秒内没打开")
+        raise ToolError(f"打开超时：{TOOL_DEADLINE:g} 秒内没打开，已经停下。（{counts}，没打开也算一次）")
     final_host = _host(final)
     late = None
     if not final.startswith(("http://", "https://")):
@@ -1133,9 +1137,6 @@ async def _outing_open(
         await _quietly(page.goto("about:blank", timeout=3000), 4)
         LEDGER.finish_page(ticket.visit_id, url=final, title="", status="被挡", note=f"跳转后被挡：{late}")
         raise ToolError(f"被挡：网页把浏览器转到了别处，{late}。没去，已经退回空白页。（{counts}）")
-    if partial and final in ("about:blank", ""):
-        LEDGER.finish_page(ticket.visit_id, url=url, title="", status="超时", note="15 秒内没打开")
-        raise ToolError(f"打开超时：{TOOL_DEADLINE:g} 秒内没打开，已经停下。（{counts}，没打开也算一次）")
     title = await _title(page)
     if status >= 400:
         LEDGER.finish_page(ticket.visit_id, url=final, title=title, status=str(status), note="报错页")
