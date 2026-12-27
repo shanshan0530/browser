@@ -9,6 +9,7 @@
 | `video_cpu.py` | 带视频的假页面两分钟：CPU、视频流请求数；对照旧版启动参数 |
 | `test_outing.py` | K96 不用浏览器的部分：临时窗口里哪个请求能发、下载文件、地址比较、当场收工记账、读页排版 |
 | `e2e_outing.py` | K96 真的 `main.py` + 真的 Chrome：临时窗口看不到聊天那边的页、饼干、本地存储、缓存；表单、POST、beacon、WebSocket、iframe、弹窗、网页自己跳转都没发出去；报错页、空白页；编号只认这一页；当场收工让出浏览器；没开时工具清单和起点一样 |
+| `test_kept_fixes.py` | K112：线上复核时修好、以前没测试守着的三处——换新容器后清掉别的主机名留下的资料夹锁、没见过的报错不把网址写进清单、42 位以上的 MCP_TOKEN nginx 也起得来（要 nginx：`K66_NGINX` 或 PATH 里） |
 | `fixtures/make_media.py` | 生成测试视频（Chrome 自己录的画布动画）、动图、封面、字幕 |
 
 ```sh
@@ -35,6 +36,6 @@ K66_MEDIA_DIR=/tmp/k66-media python tests/video_cpu.py /tmp/k66-out 120
 headless shell 往资料夹里写的东西少，A 组"用的是新的空资料夹"那一条（数资料夹里的文件）会因此不过，和改动无关。
 
 ```sh
-python -m pytest tests/test_units.py tests/test_outing.py -q
+python -m pytest tests/test_units.py tests/test_outing.py tests/test_kept_fixes.py -q
 HANDS_TEST_SHELL=1 python tests/e2e_outing.py /tmp/k96-out
 ```
