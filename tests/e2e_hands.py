@@ -130,6 +130,7 @@ class Server:
             "PYTHONUNBUFFERED": "1",
             "PLAYWRIGHT_BROWSERS_PATH": BROWSERS,
             "BROWSER_HEADLESS": "1",
+            "HANDS_TEST_SHELL": os.environ.get("HANDS_TEST_SHELL", ""),
             "DATA_DIR": self.data_dir,
             "PORT": str(MCP_PORT),
             "VISITS_PORT": str(VISITS_PORT),

@@ -39,6 +39,8 @@ TRIP_IDLE_MINUTES=10
 DAY_MAX_PAGES=24
 # "一天"从哪儿的半夜算起、清单上的时间按哪儿显示。默认她那边（洛杉矶）。
 HANDS_TIMEZONE=America/Los_Angeles
+# 自由活动的临时窗口（K96，见下面"自由活动的临时窗口"）。默认关：关着时工具清单和以前一字不差。
+FREE_OUTING_ENABLED=false
 ```
 
 ## 工具
@@ -53,6 +55,26 @@ HANDS_TIMEZONE=America/Los_Angeles
 | `execute_js`、`click`、`type_text` | 只读开着时一律拒绝 |
 
 小红书的几个工具（`read_xhs_feed` 等）只在 `BLOCKED_DOMAINS` 没挡小红书时才列出来。
+
+### 自由活动的临时窗口（K96）
+
+`FREE_OUTING_ENABLED=true` 时多列四样，只认请求头 `X-Browser-Entry: free` 加这一趟自己的 `X-Browser-Outing`
+（32 位小写十六进制，网关每趟新生成）。别的入口、别的编号调用一律 isError；自由活动也碰不到上面那几样（`navigate`、`read_page`……），
+看不到聊天和画面里开着的页面。
+
+| 工具 | 做什么 |
+|---|---|
+| `outing_open(url)` | 在这一趟的临时窗口里打开一页（算一页）。还没有窗口就先起一个干净的 |
+| `outing_read(part=1)` | 读这一页，和 `read_page` 一样分段，多一行"页：第几页"。打开成功以前、报错页都不能读 |
+| `outing_link(number, expect="")` | 开刚读的这一页列出的第几个链接（算一页）。`expect` 是网关核过的地址，对不上不开；换页旧编号作废 |
+| `outing_end()` | 当场收工：关掉整个临时窗口、让出浏览器，不等 10 分钟。收过再收也没事 |
+
+- 每趟单独起一个不带资料夹的 Chrome：没有登录、没有以前的页面、饼干、本地存储和缓存，和带资料夹的那个浏览器不是同一个进程。
+  收工、换下一趟（新编号）、这一趟到了上限，都会整个关掉。
+- 只读，发出去之前就拦：不是 GET/HEAD 的请求（提交表单、POST/PUT、sendBeacon）、网页自己发起的跳转（脚本、meta 刷新、表单）、
+  iframe、弹窗、WebSocket、下载文件。只有自己打开的那个地址能进主框架；跳转以后的地址再查一遍（内网、被挡的网站、登录、下载）。
+- 报错页（状态码 400 以上）打开了也报 isError，不能读，不算看过。下载文件、登录注册类的链接不给编号。
+- 页数照样记在 `hands.sqlite3`，和别的入口合起来算一天 24 页；收工那一趟在 `/visits` 上写"自由活动收工，当场让出来了"。
 
 所有报错、被挡、超时都用 MCP 的 `isError` 返回。每个工具 15 秒内收住（网关 20 秒就断）。
 

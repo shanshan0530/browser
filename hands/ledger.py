@@ -134,6 +134,7 @@ class Limits:
             "minutes": f"这一趟 {self.trip_minutes:g} 分钟到了",
             "day": f"今天 {self.day_pages} 页到了",
             "idle": f"{self.idle_minutes:g} 分钟没动静",
+            "released": "自由活动收工，当场让出来了",
         }.get(code or "", "")
 
 
@@ -350,6 +351,37 @@ class Ledger:
                 "UPDATE visits SET site = ?, url = ?, title = ?, status = ?, note = ? WHERE id = ?",
                 (site_of(url), strip_query(url), (title or "")[:200], status[:40], note[:300], visit_id),
             )
+
+    def release(self, trip_id: int) -> bool:
+        """这一趟当场收工、让出浏览器（K96：她来了、收工、出错都不等 10 分钟）。不算到了上限，不用歇。"""
+        now = self.clock()
+        with self._tx() as db:
+            trip = _trip(db.execute("SELECT * FROM trips WHERE id = ?", (trip_id,)).fetchone())
+            if trip is None or trip.ended_at is not None:
+                return False
+            self._end(db, trip, now, "released")
+            return True
+
+    def touch(self, trip_id: int) -> None:
+        """读页、翻页这类不开新页的动作：算"有动静"。这一趟已经收了就抛 Refused。"""
+        now = self.clock()
+        with self._tx() as db:
+            trip = _trip(db.execute("SELECT * FROM trips WHERE id = ?", (trip_id,)).fetchone())
+            if trip is not None and trip.ended_at is None:
+                trip = self._expire(db, trip, now)
+            if trip is None or trip.ended_at is not None:
+                raise Refused("这一趟已经结束了，重新来一次。", "ended")
+            db.execute("UPDATE trips SET last_active_at = ? WHERE id = ?", (now, trip.id))
+
+    def release_entry(self, entry: str) -> bool:
+        """这个入口还开着的那一趟（比如网关重启前没来得及收的）当场收掉。"""
+        now = self.clock()
+        with self._tx() as db:
+            trip = self._expire(db, self._open_trip(db), now)
+            if trip is None or trip.entry != entry:
+                return False
+            self._end(db, trip, now, "released")
+            return True
 
     def record_blocked(self, trip_id: Optional[int], entry: str, url: str, reason: str) -> None:
         now = self.clock()
